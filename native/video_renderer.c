@@ -1,5 +1,4 @@
 #define VK_NO_PROTOTYPES
-#define VK_ENABLE_BETA_EXTENSIONS
 #define PL_LIBAV_IMPLEMENTATION 1
 
 #include "video_renderer.h"
@@ -404,7 +403,7 @@ UpVideoRenderer *up_video_renderer_create(void *window_pointer)
     device_list = join_extensions(pl_vulkan_recommended_extensions,
                                   pl_vulkan_num_recommended_extensions,
                                   NULL, 0, VK_KHR_SWAPCHAIN_EXTENSION_NAME,
-                                  VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME,
+                                  "VK_KHR_portability_subset",
                                   VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME);
     if (!instance_list || !device_list) {
         set_error(renderer, "out of memory while preparing Vulkan extensions");
