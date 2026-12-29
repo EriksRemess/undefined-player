@@ -140,8 +140,21 @@ fn command_line_expands_youtube_shortcuts_and_rejects_invalid_ids() {
 }
 
 #[test]
-fn command_line_rejects_missing_files_and_unknown_options() {
-    assert_eq!(cli(&[]), Err("no media file was specified".into()));
+fn command_line_accepts_a_launcher_and_rejects_invalid_options() {
+    assert_eq!(
+        cli(&[]),
+        Ok(CliAction::Launch {
+            perf_log: false,
+            debug: false
+        })
+    );
+    assert_eq!(
+        cli(&["--perf", "--debug"]),
+        Ok(CliAction::Launch {
+            perf_log: true,
+            debug: true
+        })
+    );
     assert_eq!(cli(&["--wat"]), Err("unknown option: --wat".into()));
     assert_eq!(
         cli(&["one.mkv", "two.mkv"]),

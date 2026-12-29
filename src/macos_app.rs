@@ -6,6 +6,8 @@ use std::os::unix::ffi::OsStrExt;
 
 unsafe extern "C" {
     fn up_mac_app_is_bundle() -> bool;
+    fn up_mac_app_open_file();
+    fn up_mac_app_choosing_file() -> bool;
     fn up_mac_app_take_file() -> *mut c_char;
     fn up_mac_app_choose_file() -> *mut c_char;
     fn up_mac_app_free_path(path: *mut c_char);
@@ -23,6 +25,14 @@ fn source_from_path(path: *mut c_char) -> Result<Option<MediaSource>> {
     let path = DropGuard::new(path, |path| unsafe { up_mac_app_free_path(path) });
     let argument = unsafe { OsStr::from_bytes(CStr::from_ptr(*path).to_bytes()).to_owned() };
     MediaSource::from_argument(argument).map(Some)
+}
+
+pub(crate) fn open_file() {
+    unsafe { up_mac_app_open_file() }
+}
+
+pub(crate) fn choosing_file() -> bool {
+    unsafe { up_mac_app_choosing_file() }
 }
 
 pub(crate) fn take_source() -> Result<Option<MediaSource>> {

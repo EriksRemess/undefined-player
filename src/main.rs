@@ -2,6 +2,7 @@ use cli::{CliAction, parse_cli, usage};
 use std::env;
 use std::path::{Path, PathBuf};
 
+mod app;
 mod artwork;
 mod audio;
 mod autocrop;
@@ -16,6 +17,7 @@ mod ffi;
 mod geometry;
 mod hls;
 mod language;
+mod loader;
 mod luma;
 #[cfg(target_os = "macos")]
 mod macos_app;
@@ -46,16 +48,7 @@ fn main() {
         .next()
         .and_then(|path| PathBuf::from(path).file_name().map(|name| name.to_owned()))
         .unwrap_or_else(|| "undefined-player".into());
-    let arguments: Vec<_> = arguments.collect();
-    #[cfg(target_os = "macos")]
-    let gui_launch = macos_app::is_bundle() && arguments.is_empty();
-    #[cfg(not(target_os = "macos"))]
-    let gui_launch = false;
-    let action = match if gui_launch {
-        Ok(None)
-    } else {
-        parse_cli(arguments).map(Some)
-    } {
+    let action = match parse_cli(arguments) {
         Ok(action) => action,
         Err(error) => {
             eprintln!(
@@ -66,20 +59,20 @@ fn main() {
         }
     };
     let (source, perf_log, debug) = match action {
-        Some(CliAction::Help) => {
+        CliAction::Help => {
             println!("{}", usage(Path::new(&program)));
             return;
         }
-        Some(CliAction::Version) => {
+        CliAction::Version => {
             println!("undefined-player {}", env!("CARGO_PKG_VERSION"));
             return;
         }
-        Some(CliAction::Play {
+        CliAction::Play {
             source,
             perf_log,
             debug,
-        }) => (Some(source), perf_log, debug),
-        None => (None, false, false),
+        } => (Some(source), perf_log, debug),
+        CliAction::Launch { perf_log, debug } => (None, perf_log, debug),
     };
     unsafe { ffi::up_av_set_debug(i32::from(debug)) };
     if let Some(source) = &source
@@ -109,22 +102,14 @@ fn run_player(source: Option<source::MediaSource>, perf_log: bool) -> Result<()>
     #[cfg(target_os = "macos")]
     let source = match source {
         Some(source) => Some(source),
-        None => macos_app::choose_source()?,
+        None if macos_app::is_bundle() => match macos_app::choose_source()? {
+            Some(source) => Some(source),
+            None => return Ok(()),
+        },
+        None => None,
     };
-    let mut next = source;
-    while let Some(source) = next {
-        let source = youtube::resolve(source)?;
-        let is_youtube = matches!(source, source::MediaSource::YouTube { .. });
-        // SAFETY: SDL remains initialized on this main thread for the session.
-        next = unsafe { playback::run(source, perf_log) }.map_err(|error| {
-            if is_youtube {
-                youtube::playback_error(&error)
-            } else {
-                error
-            }
-        })?;
-    }
-    Ok(())
+    // SAFETY: the app, including opening and decode workers, drops before SDL.
+    unsafe { app::run(source, perf_log) }
 }
 
 #[cfg(test)]

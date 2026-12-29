@@ -38,6 +38,7 @@ pub(crate) struct TextOverlay<'a> {
     pub(crate) alpha: f32,
 }
 
+#[derive(Default)]
 pub(crate) struct RendererOverlays<'a> {
     pub(crate) info: Option<TextOverlay<'a>>,
     pub(crate) details: Option<&'a CStr>,
@@ -46,7 +47,14 @@ pub(crate) struct RendererOverlays<'a> {
     pub(crate) scrubber: Option<overlay::Scrubber>,
     pub(crate) chapter_markers: &'a [f32],
     pub(crate) subtitle: Option<DisplayedSubtitle<'a>>,
-    pub(crate) palette: &'a CStr,
+    pub(crate) palette: Option<&'a CStr>,
+    pub(crate) launcher: Option<Launcher<'a>>,
+}
+
+pub(crate) struct Launcher<'a> {
+    dimensions: WindowDimensions,
+    hovered: Option<crate::app::OpenAction>,
+    message: &'a CStr,
 }
 
 fn processing_details(
@@ -213,6 +221,44 @@ impl<'window> Renderer<'window> {
         self.overlays.set_close_hovered(hovered)
     }
 
+    pub(crate) fn launcher(
+        &mut self,
+        background: &VideoFrame,
+        dimensions: WindowDimensions,
+        hovered: Option<crate::app::OpenAction>,
+        message: &CStr,
+    ) -> Result<()> {
+        self.display(
+            VideoFrames {
+                current: background,
+                previous: None,
+                next: None,
+            },
+            dimensions.pixel_width,
+            dimensions.pixel_height,
+            1.0,
+            c"",
+            RendererOverlays {
+                launcher: Some(Launcher {
+                    dimensions,
+                    hovered,
+                    message,
+                }),
+                ..Default::default()
+            },
+        )
+    }
+
+    pub(crate) fn begin_session(&mut self, radius: u16) {
+        self.reset_autocrop();
+        self.set_corner_radius(radius);
+        self.set_close_hovered(false);
+        #[cfg(target_os = "macos")]
+        unsafe {
+            ffi::up_video_renderer_native_end(self.context)
+        };
+    }
+
     pub(crate) fn display(
         &mut self,
         frames: VideoFrames<'_>,
@@ -271,25 +317,33 @@ impl<'window> Renderer<'window> {
             .position
             .map_or(c"", |overlay| overlay.text)
             .to_string_lossy();
-        let prepared = self.overlays.prepare(
-            overlay::Content {
-                title: &title.to_string_lossy(),
-                info: &info,
-                details: &details,
-                metadata: &overlays.metadata.map_or(c"", |text| text).to_string_lossy(),
-                position: &position,
-                palette: &overlays.palette.to_string_lossy(),
-            },
-            overlay::Visibility {
-                top_bar: top_bar_alpha,
-                info: overlays.info.map_or(0.0, |overlay| overlay.alpha),
-                position: overlays.position.map_or(0.0, |overlay| overlay.alpha),
-                scrubber: overlays.scrubber,
-                chapter_markers: overlays.chapter_markers,
-            },
-            width,
-            height,
-        )?;
+        let prepared = if let Some(launcher) = overlays.launcher {
+            self.overlays.launcher(
+                launcher.dimensions,
+                launcher.hovered,
+                &launcher.message.to_string_lossy(),
+            )?
+        } else {
+            self.overlays.prepare(
+                overlay::Content {
+                    title: &title.to_string_lossy(),
+                    info: &info,
+                    details: &details,
+                    metadata: &overlays.metadata.map_or(c"", |text| text).to_string_lossy(),
+                    position: &position,
+                    palette: &overlays.palette.unwrap_or(c"").to_string_lossy(),
+                },
+                overlay::Visibility {
+                    top_bar: top_bar_alpha,
+                    info: overlays.info.map_or(0.0, |overlay| overlay.alpha),
+                    position: overlays.position.map_or(0.0, |overlay| overlay.alpha),
+                    scrubber: overlays.scrubber,
+                    chapter_markers: overlays.chapter_markers,
+                },
+                width,
+                height,
+            )?
+        };
         let overlay = prepared.descriptor();
         let rendered_subtitle = overlays
             .subtitle

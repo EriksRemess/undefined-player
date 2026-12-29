@@ -80,7 +80,9 @@ tests require DejaVu fonts. No desktop or GPU is needed for these checks.
 The ignored `external_network_media_survives_long_pause` test uses `UP_TEST_URL`
 and pauses for `UP_TEST_PAUSE_SECONDS` (600 by default).
 Run `cargo test rejected_hls_segments -- --ignored` to check HTTP errors at the
-end of a stream. It serves a generated clip on a temporary loopback port.
+end of a stream. Run `cargo test stalled_open_can_be_replaced -- --ignored`
+to check cancellation against an HTTP server that accepts a connection and
+never sends a response. Both tests use temporary loopback ports.
 
 On a Mac with a desktop and supported GPU:
 
@@ -125,7 +127,7 @@ shortcut. Document declarations register an alternate viewer, not a default.
 
 ## Linux packaging
 
-`make install` installs the binary and desktop entry under `~/.local`;
+`make install` installs the binary, desktop entry and icon under `~/.local`.
 `make uninstall` removes them. Override `PREFIX` and `DESTDIR` as needed.
 On macOS, these targets handle only the CLI binary.
 
@@ -172,7 +174,7 @@ Do not redistribute builds using FFmpeg’s `--enable-nonfree` configuration.
 
 | Area | Modules |
 | --- | --- |
-| Startup and Finder requests | `main.rs`, `macos_app.rs`, `native/app_macos.m` |
+| Window, launcher and opening requests | `main.rs`, `app.rs`, `loader.rs`, `macos_app.rs`, `native/app_macos.m` |
 | Playback and timing | `playback.rs`, `clock.rs`, `presentation.rs` |
 | Command search and argument steps | `palette.rs` |
 | Demux, decode, buffering | `media.rs`, `decoder.rs`, `worker.rs`, `read_ahead.rs` |
@@ -211,8 +213,17 @@ enlarged output bypasses the renderer’s bob. Paused results are cached.
 Shared hit regions keep controls and resizing aligned. macOS content dragging
 uses ordinary SDL events because Cocoa draggable hit regions consume clicks
 and motion. Rounded masks follow size/scale changes and are disabled fullscreen.
-SDL stays alive across Finder requests while each playback session releases
-its decoder, audio, and renderer resources.
+The app keeps one window and renderer across playback sessions. A background
+worker resolves links, opens FFmpeg and buffers media with audio paused.
+Only one open and one pending replacement can exist at a time. A newer
+request interrupts the worker and replaces any pending request. Cancelled
+results are discarded, even when the worker finished just before cancellation.
+
+The main thread switches sessions after preparation succeeds. It releases
+the old decoder, audio, desktop controls and resume state before starting
+the next session. AVFoundation candidates defer initial buffering until the
+main thread tries native playback. The app joins the opener before releasing
+the renderer’s shared hardware device and shutting down SDL.
 
 ### Buffering and synchronization
 

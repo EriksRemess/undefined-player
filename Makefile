@@ -4,6 +4,7 @@ CODESIGN_IDENTITY ?= -
 
 BINARY := undefined-player
 DESKTOP_FILE := data/undefined-player.desktop
+ICON_PATH := share/icons/hicolor/scalable/apps/$(BINARY).svg
 VERSION := $(shell awk -F'"' '/^version = / { print $$2; exit }' Cargo.toml)
 ARCH ?= $(shell uname -m)
 TARBALL_NAME := $(BINARY)-$(VERSION)-linux-$(ARCH)
@@ -135,6 +136,7 @@ tarball: build
 	rm -rf target/dist/$(TARBALL_NAME)
 	install -Dm755 $(TARBALL_BINARY) target/dist/$(TARBALL_NAME)/bin/$(BINARY)
 	install -Dm644 $(DESKTOP_FILE) target/dist/$(TARBALL_NAME)/share/applications/$(BINARY).desktop
+	install -Dm644 data/$(BINARY).svg target/dist/$(TARBALL_NAME)/$(ICON_PATH)
 	install -Dm644 README.md target/dist/$(TARBALL_NAME)/README.md
 	install -m644 USAGE.md CONFIGURATION.md DEVELOPMENT.md target/dist/$(TARBALL_NAME)/
 	install -Dm644 LICENSE target/dist/$(TARBALL_NAME)/LICENSE
@@ -151,6 +153,7 @@ ifeq ($(HOST_OS),Darwin)
 else
 	install -Dm755 target/release/$(BINARY) $(DESTDIR)$(PREFIX)/bin/$(BINARY)
 	install -Dm644 $(DESKTOP_FILE) $(DESTDIR)$(PREFIX)/share/applications/$(BINARY).desktop
+	install -Dm644 data/$(BINARY).svg $(DESTDIR)$(PREFIX)/$(ICON_PATH)
 	@if command -v update-desktop-database >/dev/null 2>&1; then \
 		update-desktop-database $(DESTDIR)$(PREFIX)/share/applications; \
 	fi
@@ -160,6 +163,7 @@ uninstall:
 	rm -f $(DESTDIR)$(PREFIX)/bin/$(BINARY)
 ifneq ($(HOST_OS),Darwin)
 	rm -f $(DESTDIR)$(PREFIX)/share/applications/$(BINARY).desktop
+	rm -f $(DESTDIR)$(PREFIX)/$(ICON_PATH)
 	@if command -v update-desktop-database >/dev/null 2>&1; then \
 		update-desktop-database $(DESTDIR)$(PREFIX)/share/applications; \
 	fi

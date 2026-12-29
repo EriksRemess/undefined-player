@@ -276,10 +276,13 @@ impl Session {
     }
 
     pub(crate) fn observe(&mut self, position: f64) {
-        if self.started && position.is_finite() {
+        if self.started && !self.finished && position.is_finite() {
             self.position = position.max(0.0);
-            self.finished = false;
         }
+    }
+
+    pub(crate) fn seeked(&mut self) {
+        self.finished = false;
     }
 
     fn remove(&self) {
@@ -291,7 +294,7 @@ impl Session {
     }
 
     pub(crate) fn complete(&mut self) {
-        if self.started {
+        if self.started && !self.finished {
             self.remove();
             self.finished = true;
         }
@@ -433,6 +436,25 @@ mod tests {
             }
             assert_eq!(store.load().unwrap(), None);
         }
+    }
+
+    #[test]
+    fn finished_video_stays_complete_while_another_file_opens() {
+        let fixture = Fixture::new();
+        let store = fixture.store("first");
+        let mut session = fixture.session("first");
+        session.observe(3.0);
+        session.complete();
+        session.observe(4.1);
+        drop(session);
+        assert_eq!(store.load().unwrap(), None);
+
+        let mut replay = fixture.session("first");
+        replay.complete();
+        replay.seeked();
+        replay.observe(1.0);
+        drop(replay);
+        assert_eq!(store.load().unwrap(), Some(1.0));
     }
 
     #[test]

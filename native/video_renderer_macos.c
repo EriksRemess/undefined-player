@@ -434,6 +434,12 @@ void *up_video_renderer_device(UpVideoRenderer *renderer)
     return renderer->hw_device;
 }
 
+void up_video_renderer_native_end(UpVideoRenderer *renderer)
+{
+    up_native_playback_destroy(renderer->native);
+    renderer->native = NULL;
+}
+
 void *up_video_renderer_native_begin(UpVideoRenderer *renderer, const char *path)
 {
     if (!renderer->native)

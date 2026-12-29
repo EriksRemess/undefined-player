@@ -1,5 +1,6 @@
 use crate::clock::WallClock;
 use crate::decoder::VideoFrame;
+use crate::loader::Opened;
 use crate::media::{Media, SeekError};
 use crate::metadata::{VideoInfo, source_display_title, source_title};
 use crate::mpris::{Mpris, MprisCommand, PlaybackStatus, seconds_to_microseconds};
@@ -9,10 +10,9 @@ use crate::presentation::{
     ChapterHeading, PositionNotice, PresentationStats, TopBar, next_track, subtitle_status_text,
     track_status_text,
 };
-use crate::renderer::{Renderer, RendererOverlays, TextOverlay, VideoFrames};
-use crate::source::MediaSource;
+use crate::renderer::{RendererOverlays, TextOverlay, VideoFrames};
 use crate::subtitles::SubtitleTrack;
-use crate::window::{Action, IdleCursor, Window, WindowShape, action_for_key};
+use crate::window::{Action, IdleCursor, Window, action_for_key};
 use crate::worker::DecodeWorker;
 use crate::{Result, ffi};
 use std::collections::VecDeque;
@@ -32,15 +32,8 @@ fn accepts_key_event(key: u32, repeat: bool, palette_open: bool) -> bool {
             ))
 }
 
-pub(crate) fn resume_background(
-    prompt_pending: bool,
-    video_available: bool,
-) -> Result<Option<VideoFrame>> {
-    if prompt_pending && !video_available {
-        VideoFrame::black().map(Some)
-    } else {
-        Ok(None)
-    }
+pub(crate) fn startup_background(video_available: bool) -> Result<Option<VideoFrame>> {
+    (!video_available).then(VideoFrame::black).transpose()
 }
 
 fn toggle_fullscreen(window: &Window, fullscreen: &mut bool) -> Result<()> {
@@ -135,51 +128,34 @@ pub(crate) unsafe fn seek_to(
     Ok(Some(position))
 }
 
-// SDL remains alive across Finder requests while each playback session drops
-// its decoder, audio stream, GPU resources and saved resume state normally.
 /// # Safety
-/// Run on the SDL main thread with SDL initialized for the entire session.
-pub(crate) unsafe fn run(source: MediaSource, perf_log: bool) -> Result<Option<MediaSource>> {
-    let mut config = crate::config::Config::load();
+/// Run on the SDL main thread. The opened media must use this app's device.
+pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Result<Option<Opened>> {
+    let Opened {
+        source,
+        mut media,
+        mut config,
+    } = opened;
+    let window = app.window;
+    let renderer = &mut app.renderer;
+    let opening = &mut app.opening;
+    let perf_log = app.perf;
     let metadata_title = CString::new(source_title(&source))
         .map_err(|_| "media title contains a NUL byte".to_string())?;
     let title = CString::new(source_display_title(&source))
         .map_err(|_| "media title contains a NUL byte".to_string())?;
-    let window = unsafe { Window::create(&title)? };
-    let window_shape = match WindowShape::create(&window) {
-        Ok(input) => input,
-        Err(error) => {
-            eprintln!(
-                "warning: {error}; window dragging, the window menu, and rounded corners are unavailable"
-            );
-            None
-        }
-    };
-    let mut renderer = Renderer::create(&window)?;
-    renderer.set_corner_radius(config.corner_radius);
-    let mut media = unsafe { Media::open(&source, renderer.device(), perf_log)? };
-    unsafe { media.prefer_initial_audio_language(&config.preferred_audio_language) };
+    renderer.begin_session(config.corner_radius);
+    unsafe { ffi::up_window_set_title(window.as_ptr(), title.as_ptr()) };
     #[cfg(target_os = "macos")]
-    unsafe {
-        media.try_native_playback(&source, &mut renderer)?
-    };
-    let native_playback = media.is_native();
-
-    if let Err(hardware_error) = unsafe { media.fill_initial_queues() } {
-        if !media.video.uses_hardware {
-            return Err(hardware_error);
+    if media.prefers_native(&source) {
+        unsafe { media.try_native_playback(&source, renderer)? };
+        if !media.is_native() {
+            media = crate::loader::buffer(media, &source, &config, perf_log)?;
         }
-        eprintln!(
-            "warning: hardware decoding failed ({hardware_error}); restarting with software decoding"
-        );
-        drop(media);
-        media = unsafe { Media::open(&source, None, perf_log)? };
-        unsafe { media.prefer_initial_audio_language(&config.preferred_audio_language) };
-        unsafe { media.fill_initial_queues()? };
     }
-    if media.video_queue.is_empty() && media.eof {
-        return Err("the video decoder produced no frames".into());
-    }
+    let native_playback = media.is_native();
+    media.audio_control().set_muted(app.muted)?;
+    media.native_mute(app.muted);
     let mut video_info_pending = media.video_queue.is_empty();
     let mut video_info = unsafe {
         VideoInfo::inspect(
@@ -228,14 +204,12 @@ pub(crate) unsafe fn run(source: MediaSource, perf_log: bool) -> Result<Option<M
         });
     let mut resume_prompt = resume_session.saved.map(crate::resume::Prompt::new);
     let initial_prompt = resume_prompt.as_ref().map(crate::resume::Prompt::text);
-    // Audio may fill its queue before the first picture is decoded. The
-    // paused startup prompt must still have a background it can render on.
-    let resume_background =
-        resume_background(resume_prompt.is_some(), !media.video_queue.is_empty())?;
-    window.set_minimum_size()?;
+    // Clear the previous source even if the new one begins with audio only.
+    let background = startup_background(!media.video_queue.is_empty())?;
+    renderer.update_window_shape(app.shape.as_ref())?;
     let (mut width, mut height) = window.pixel_size()?;
     renderer.resize(width, height)?;
-    if let Some(first_frame) = media.video_queue.front().or(resume_background.as_ref()) {
+    if let Some(first_frame) = media.video_queue.front().or(background.as_ref()) {
         renderer.display(
             VideoFrames {
                 current: first_frame,
@@ -247,14 +221,8 @@ pub(crate) unsafe fn run(source: MediaSource, perf_log: bool) -> Result<Option<M
             1.0,
             &title,
             RendererOverlays {
-                info: None,
-                details: None,
-                metadata: None,
-                position: None,
-                scrubber: None,
-                chapter_markers: &[],
-                subtitle: None,
-                palette: initial_prompt.as_deref().unwrap_or(c""),
+                palette: initial_prompt.as_deref(),
+                ..Default::default()
             },
         )?;
     }
@@ -282,6 +250,7 @@ pub(crate) unsafe fn run(source: MediaSource, perf_log: bool) -> Result<Option<M
         artwork.as_ref().map(|artwork| artwork.path.as_path()),
     );
     if let Some(mpris) = &mpris {
+        mpris.options(app.muted, false);
         mpris.navigation(
             chapters.target(0.0, false).is_some(),
             chapters.target(0.0, true).is_some(),
@@ -300,10 +269,9 @@ pub(crate) unsafe fn run(source: MediaSource, perf_log: bool) -> Result<Option<M
         .collect::<Vec<_>>();
     let mut running = true;
     let mut paused = resume_prompt.is_some();
-    let mut muted = false;
     let mut looping = false;
     let mut mpris_stopped = false;
-    let mut fullscreen = false;
+
     let mut info_visible = false;
     let mut palette = Palette::new();
     let mut subtitles_visible = false;
@@ -330,13 +298,18 @@ pub(crate) unsafe fn run(source: MediaSource, perf_log: bool) -> Result<Option<M
     let mut report_max_frame_gap = Duration::ZERO;
     let mut last_native_overlay = Instant::now();
     while running {
-        #[cfg(target_os = "macos")]
-        if let Some(source) = crate::macos_app::take_source()? {
-            return Ok(Some(source));
-        }
+        let was_opening = opening.busy();
         let mut presented_this_iteration = false;
         let mut event: ffi::UpEvent = unsafe { std::mem::zeroed() };
         while unsafe { ffi::up_platform_poll_event(&mut event) } != 0 {
+            if unsafe { opening.event(window, &event) } {
+                if palette.open {
+                    palette.open = false;
+                    unsafe { ffi::up_platform_start_text_input(window.as_ptr(), 0) };
+                }
+                redraw = true;
+                continue;
+            }
             match event.type_ {
                 ffi::UpEventType_UP_EVENT_QUIT | ffi::UpEventType_UP_EVENT_WINDOW_CLOSE => {
                     running = false
@@ -407,7 +380,7 @@ pub(crate) unsafe fn run(source: MediaSource, perf_log: bool) -> Result<Option<M
                         } else if window.close_button_contains(event.x, event.y) {
                             running = false;
                         } else if event.clicks >= 2 {
-                            toggle_fullscreen(&window, &mut fullscreen)?;
+                            toggle_fullscreen(window, &mut app.fullscreen)?;
                         }
                     }
                 }
@@ -452,7 +425,7 @@ pub(crate) unsafe fn run(source: MediaSource, perf_log: bool) -> Result<Option<M
                         let selection = match event.key {
                             ffi::UpKey_UP_KEY_ESCAPE => {
                                 palette.open = false;
-                                unsafe { ffi::up_platform_start_text_input(0) };
+                                unsafe { ffi::up_platform_start_text_input(window.as_ptr(), 0) };
                                 None
                             }
                             ffi::UpKey_UP_KEY_RETURN => {
@@ -460,7 +433,9 @@ pub(crate) unsafe fn run(source: MediaSource, perf_log: bool) -> Result<Option<M
                                     palette.activate(audio_track_count > 1, subtitles_available);
                                 if selection.is_some() {
                                     palette.open = false;
-                                    unsafe { ffi::up_platform_start_text_input(0) };
+                                    unsafe {
+                                        ffi::up_platform_start_text_input(window.as_ptr(), 0)
+                                    };
                                 }
                                 selection
                             }
@@ -544,11 +519,13 @@ pub(crate) unsafe fn run(source: MediaSource, perf_log: bool) -> Result<Option<M
                             Some(PaletteCommand::Input(_)) | None => continue,
                         }
                     } else {
-                        if event.key == ffi::UpKey_UP_KEY_P && event.modifiers & 3 == 3 {
+                        if event.key == ffi::UpKey_UP_KEY_P
+                            && event.modifiers == (ffi::UP_MOD_CTRL | ffi::UP_MOD_SHIFT)
+                        {
                             palette.open = true;
                             palette.query.clear();
                             palette.selected = 0;
-                            unsafe { ffi::up_platform_start_text_input(1) };
+                            unsafe { ffi::up_platform_start_text_input(window.as_ptr(), 1) };
                             redraw = true;
                             continue;
                         }
@@ -599,6 +576,7 @@ pub(crate) unsafe fn run(source: MediaSource, perf_log: bool) -> Result<Option<M
                             );
                             redraw = true;
                         }
+                        Some(Action::Open(action)) => opening.activate(window, action),
                         Some(Action::Quit) => running = false,
                         Some(action @ (Action::PreviousChapter | Action::NextChapter)) => {
                             let position = pending_position.unwrap_or_else(|| {
@@ -647,7 +625,7 @@ pub(crate) unsafe fn run(source: MediaSource, perf_log: bool) -> Result<Option<M
                             mpris_stopped = false;
                         }
                         Some(Action::ToggleFullscreen) => {
-                            toggle_fullscreen(&window, &mut fullscreen)?;
+                            toggle_fullscreen(window, &mut app.fullscreen)?;
                             redraw = true;
                         }
                         Some(Action::ToggleInfo) => {
@@ -655,16 +633,20 @@ pub(crate) unsafe fn run(source: MediaSource, perf_log: bool) -> Result<Option<M
                             redraw = true;
                         }
                         Some(Action::ToggleMute) => {
-                            let requested = !muted;
+                            let requested = !app.muted;
                             audio_control.set_muted(requested)?;
                             if native_playback {
                                 decoder.lock()?.native_mute(requested);
                             }
-                            muted = requested;
+                            app.muted = requested;
                             if let Some(mpris) = &mpris {
-                                mpris.options(muted, looping);
+                                mpris.options(app.muted, looping);
                             }
-                            let status = if muted { "AUDIO: MUTED" } else { "AUDIO: ON" };
+                            let status = if app.muted {
+                                "AUDIO: MUTED"
+                            } else {
+                                "AUDIO: ON"
+                            };
                             eprintln!("{}", status.to_ascii_lowercase());
                             position_notice.show_text(
                                 CString::new(status)
@@ -675,7 +657,7 @@ pub(crate) unsafe fn run(source: MediaSource, perf_log: bool) -> Result<Option<M
                         Some(Action::ToggleLoop) => {
                             looping.toggle();
                             if let Some(mpris) = &mpris {
-                                mpris.options(muted, looping);
+                                mpris.options(app.muted, looping);
                             }
                             let status = if looping { "LOOP: ON" } else { "LOOP: OFF" };
                             eprintln!("{}", status.to_ascii_lowercase());
@@ -851,13 +833,27 @@ pub(crate) unsafe fn run(source: MediaSource, perf_log: bool) -> Result<Option<M
                 }
             }
         }
-        cursor.update(&window);
-        redraw |= renderer.update_window_shape(window_shape.as_ref())?;
+        cursor.update(window);
+        redraw |= renderer.update_window_shape(app.shape.as_ref())?;
         redraw |= renderer.set_close_hovered(
             mouse_position.is_some_and(|(x, y)| window.close_button_contains(x, y)),
         );
         if !running {
             break;
+        }
+        if let Some(next) = opening.poll()? {
+            if palette.open {
+                unsafe { ffi::up_platform_start_text_input(window.as_ptr(), 0) };
+            }
+            if scrub_preview.is_some() {
+                unsafe { ffi::up_platform_capture_mouse(0) };
+            }
+            return Ok(Some(next));
+        }
+        redraw |= was_opening != opening.busy();
+        if let Some(message) = opening.notice.take() {
+            position_notice.show_text(message.to_owned());
+            redraw = true;
         }
         let mut seek_failed = false;
         if let Some(position) = pending_position.take() {
@@ -904,6 +900,7 @@ pub(crate) unsafe fn run(source: MediaSource, perf_log: bool) -> Result<Option<M
         {
             clock.seek(playback_target);
             pending_seek_anchor = None;
+            resume_session.seeked();
         }
 
         // SDL/PipeWire consumes audio in period-sized chunks (1024 samples on
@@ -1040,7 +1037,7 @@ pub(crate) unsafe fn run(source: MediaSource, perf_log: bool) -> Result<Option<M
                 .map(|queued| &queued.frame)
                 // Redraw on black after the answer too, so the old prompt
                 // clears while audio plays ahead of the first video frame.
-                .or(resume_background.as_ref())
+                .or(background.as_ref())
         {
             let stats_info = info_visible.then(|| {
                 if native_playback {
@@ -1053,11 +1050,17 @@ pub(crate) unsafe fn run(source: MediaSource, perf_log: bool) -> Result<Option<M
             let persistent_position = (position_notice.text.is_none()
                 && (info_visible || controls_visible))
                 .then(|| timeline_text(playback_time - playback_start, media_duration));
-            let position = position_notice
-                .text
-                .as_deref()
-                .or(persistent_position.as_deref());
-            let position_alpha = if position_notice.text.is_some() {
+            let position = if opening.busy() {
+                Some(c"OPENING...   ESC TO CANCEL")
+            } else {
+                position_notice
+                    .text
+                    .as_deref()
+                    .or(persistent_position.as_deref())
+            };
+            let position_alpha = if opening.busy() {
+                1.0
+            } else if position_notice.text.is_some() {
                 position_notice.alpha
             } else if info_visible {
                 1.0
@@ -1085,7 +1088,9 @@ pub(crate) unsafe fn run(source: MediaSource, perf_log: bool) -> Result<Option<M
                 .index()
                 .and_then(|index| chapters.label(index))
                 .unwrap_or(&title);
-            let palette_text = palette.display(audio_track_count > 1, subtitles_available);
+            let palette_text = palette
+                .open
+                .then(|| palette.display(audio_track_count > 1, subtitles_available));
             let prompt_text = resume_prompt.as_ref().map(crate::resume::Prompt::text);
             let display_started = Instant::now();
             renderer.display(
@@ -1099,6 +1104,7 @@ pub(crate) unsafe fn run(source: MediaSource, perf_log: bool) -> Result<Option<M
                 top_bar.alpha,
                 heading,
                 RendererOverlays {
+                    launcher: None,
                     info: stats_info
                         .as_deref()
                         .map(|text| TextOverlay { text, alpha: 1.0 }),
@@ -1115,13 +1121,7 @@ pub(crate) unsafe fn run(source: MediaSource, perf_log: bool) -> Result<Option<M
                     subtitle: subtitles_visible
                         .then(|| subtitle_tracks[selected_subtitle_track].current())
                         .flatten(),
-                    palette: if let Some(text) = prompt_text.as_deref() {
-                        text
-                    } else if palette.open {
-                        palette_text.as_c_str()
-                    } else {
-                        c""
-                    },
+                    palette: prompt_text.as_deref().or(palette_text.as_deref()),
                 },
             )?;
             if perf_log {
@@ -1218,7 +1218,9 @@ pub(crate) unsafe fn run(source: MediaSource, perf_log: bool) -> Result<Option<M
                 scrub_preview,
                 &mut pending_position,
                 &mut resume_session,
-            ) {
+            ) && !opening.busy()
+                && !opening.choosing()
+            {
                 break;
             }
             mpris_stopped = false;
@@ -1264,13 +1266,12 @@ mod tests {
 
     #[test]
     fn startup_background_is_available_without_decoded_video() {
-        let background = resume_background(true, false).unwrap().unwrap();
+        let background = startup_background(false).unwrap().unwrap();
         assert_eq!(background.dimensions(), (16, 16));
         assert_eq!(
             unsafe { ffi::up_av_frame_is_hardware(background.as_ptr()) },
             0
         );
-        assert!(resume_background(true, true).unwrap().is_none());
-        assert!(resume_background(false, false).unwrap().is_none());
+        assert!(startup_background(true).unwrap().is_none());
     }
 }

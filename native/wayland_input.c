@@ -99,6 +99,11 @@ static void pointer_button(void *data, struct wl_pointer *pointer,
         return;
     }
 
+    if (SDL_GetBooleanProperty(SDL_GetWindowProperties(input->window), UP_LAUNCHER_PROPERTY, false) &&
+        up_launcher_hit(input->x, input->y, width, height, pixel_width, pixel_height)) {
+        input->last_click_time = 0;
+        return;
+    }
     const uint32_t elapsed = time - input->last_click_time;
     const double dx = input->x - input->last_click_x;
     const double dy = input->y - input->last_click_y;

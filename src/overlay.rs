@@ -622,6 +622,116 @@ impl Overlays {
         self.chapter_key = Some((markers.to_vec(), width));
     }
 
+    pub(crate) fn launcher(
+        &mut self,
+        dimensions: crate::window::WindowDimensions,
+        hovered: Option<crate::app::OpenAction>,
+        message: &str,
+    ) -> Result<Prepared<'_>> {
+        use crate::app::OpenAction;
+        let (width, height) = (dimensions.pixel_width, dimensions.pixel_height);
+        let layout = crate::window::LauncherLayout::new(dimensions);
+        self.prepare(
+            Content {
+                title: "",
+                info: "",
+                details: "",
+                metadata: "",
+                position: "",
+                palette: "",
+            },
+            Visibility {
+                top_bar: 1.0,
+                info: 0.0,
+                position: 0.0,
+                scrubber: None,
+                chapter_markers: &[],
+            },
+            width,
+            height,
+        )?;
+        let solid = |dst, color| ffi::UpOverlayPart {
+            texture: 0,
+            src: [0., 0., 1., 1.],
+            dst,
+            color,
+        };
+        self.parts.insert(
+            0,
+            solid(
+                [0., 0., width as f32, height as f32],
+                [0.045, 0.065, 0.105, 1.],
+            ),
+        );
+        // Reuse the details area of the text atlas until the first video.
+        self.text_key = None;
+        let blue = [0.40, 0.84, 1.0, 1.0];
+        let white = [0.95, 0.97, 1.0, 1.0];
+        let muted = [0.64, 0.72, 0.83, 1.0];
+        let icon_y = DETAILS_Y + 6 * LINE_ADVANCE;
+        for row in 0..34 {
+            let start = (icon_y + row) * WIDTH;
+            self.text.pixels[start..start + 2 + 2 * row.min(33 - row)].fill(255);
+        }
+        self.parts.push(ffi::UpOverlayPart {
+            texture: 1,
+            src: [0., icon_y as f32, 34., (icon_y + 34) as f32],
+            dst: layout.rect(-218., -84., 34., 34.),
+            color: blue,
+        });
+        let mut label = |row, text: &str, x: f32, y: f32, scale: f32, color| -> Result<()> {
+            let top = DETAILS_Y + row * LINE_ADVANCE;
+            let w = self.text.text(0, top, text)? as f32;
+            let ink = (top + ACCENT_PAD) as f32;
+            let h = BASE_HEIGHT as f32;
+            self.parts.push(ffi::UpOverlayPart {
+                texture: 1,
+                src: [0., ink, w, ink + h],
+                dst: layout.rect(
+                    x - w * scale * 0.5,
+                    y - h * scale * 0.5,
+                    w * scale,
+                    h * scale,
+                ),
+                color,
+            });
+            Ok(())
+        };
+        label(0, "UNDEFINED PLAYER", 28., -67., 2., white)?;
+        label(1, message, 0., 87., 1., muted)?;
+        for (index, action, name, center) in [
+            (0, OpenAction::File, "OPEN FILE", -128.),
+            (1, OpenAction::Paste, "PASTE URL", 128.),
+        ] {
+            label(2 + index * 2, name, center - 46., 18., 1., white)?;
+            label(
+                3 + index * 2,
+                action.shortcut(),
+                center + 66.,
+                18.,
+                1.,
+                blue,
+            )?;
+        }
+        // Insert both backgrounds below the labels.
+        for action in [OpenAction::File, OpenAction::Paste] {
+            let color = if hovered == Some(action) {
+                [0.14, 0.27, 0.38, 1.]
+            } else {
+                [0.10, 0.15, 0.22, 1.]
+            };
+            self.parts.insert(1, solid(layout.button(action), color));
+        }
+        self.parts
+            .retain(|p| p.dst[2] > p.dst[0] && p.dst[3] > p.dst[1]);
+        self.text.serial += 1;
+        Ok(Prepared {
+            text: &self.text,
+            title: &self.title,
+            parts: &self.parts,
+        })
+    }
+
     pub fn prepare(
         &mut self,
         content: Content<'_>,

@@ -41,6 +41,11 @@ low-resolution SDR videos can use Apple ML 2× upscaling. Press **U** to compare
 
 ## Playback
 
+Launch Undefined Player on Linux to open a file, paste a link or drop a video
+onto the window. During playback, **Ctrl+O** opens another file and **Ctrl+V**
+plays a link from the clipboard. On macOS use **Command+O** and **Command+V**.
+Press **Esc** to cancel a pending open.
+
 **Space** pauses, **F** toggles fullscreen, **Left/Right** seeks, **S** toggles
 subtitles, and **Q** quits. **Ctrl+Shift+P** opens the command palette;
 **Command+Shift+P** also works on macOS.

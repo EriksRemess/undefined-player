@@ -2,6 +2,10 @@
 #include <stdint.h>
 #define UP_CORNER_RADIUS_PROPERTY "undefined-player.corner-radius"
 
+#define UP_LAUNCHER_PROPERTY "undefined-player.launcher"
+
+int up_launcher_hit(double x, double y, int width, int height, int pixel_width, int pixel_height);
+
 // Implemented in Rust. SDL and Wayland use the same hit regions as playback.
 enum UpHitRegion {
     UP_HIT_CONTENT = 0,

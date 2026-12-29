@@ -7,10 +7,11 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr::{self, NonNull};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 include!("mpris_types.rs");
 
-const TRACK_ID: &CStr = c"/com/github/undefined_player/track/1";
+static NEXT_TRACK: AtomicU64 = AtomicU64::new(1);
 const COMMAND_CAPACITY: usize = 16;
 
 impl PlaybackStatus {
@@ -24,6 +25,7 @@ impl PlaybackStatus {
 }
 
 struct State {
+    track_id: CString,
     title: CString,
     artist: Option<CString>,
     art_uri: Option<CString>,
@@ -39,7 +41,9 @@ struct State {
 }
 impl State {
     fn new(title: &CStr, artist: Option<&str>, source: &MediaSource, duration_us: i64) -> Self {
+        let id = NEXT_TRACK.fetch_add(1, Ordering::Relaxed);
         Self {
+            track_id: CString::new(format!("/com/github/undefined_player/track/{id}")).unwrap(),
             title: if title.is_empty() {
                 c"Unknown media"
             } else {
@@ -76,7 +80,7 @@ impl State {
             (false, b"Previous") => MprisCommand::PreviousChapter,
             (false, b"Seek") => MprisCommand::Seek(value),
             (false, b"SetPosition")
-                if track_id == Some(TRACK_ID)
+                if track_id == Some(self.track_id.as_c_str())
                     && self.duration_us > 0
                     && (0..=self.duration_us).contains(&value) =>
             {
@@ -142,7 +146,7 @@ impl State {
             }
             (false, b"Metadata") => {
                 value.kind = ffi::UP_MPRIS_VALUE_METADATA;
-                value.track_id = TRACK_ID.as_ptr();
+                value.track_id = self.track_id.as_ptr();
                 value.title = self.title.as_ptr();
                 value.artist = self
                     .artist
@@ -338,11 +342,33 @@ impl Drop for Mpris {
 mod tests {
     use super::*;
     #[test]
+    fn replacing_media_rejects_delayed_seeks_to_the_previous_track() {
+        let previous = State::new(c"First", None, &MediaSource::File("first".into()), 100);
+        let mut current = State::new(c"Second", None, &MediaSource::File("second".into()), 100);
+        let old = previous.property(false, b"Metadata").unwrap();
+        let new = current.property(false, b"Metadata").unwrap();
+        current.command(
+            false,
+            b"SetPosition",
+            Some(unsafe { CStr::from_ptr(old.track_id) }),
+            20,
+        );
+        current.command(
+            false,
+            b"SetPosition",
+            Some(unsafe { CStr::from_ptr(new.track_id) }),
+            30,
+        );
+        assert_eq!(current.commands, [MprisCommand::SetPosition(30)]);
+    }
+
+    #[test]
     fn set_position_ignores_requests_outside_the_track() {
         let source = MediaSource::File(Path::new("/tmp/video.mkv").into());
         let mut state = State::new(c"Video", None, &source, 100);
+        let track_id = state.track_id.clone();
         for value in [-1, 0, 100, 101] {
-            state.command(false, b"SetPosition", Some(TRACK_ID), value);
+            state.command(false, b"SetPosition", Some(&track_id), value);
         }
         assert_eq!(
             state.commands.into_iter().collect::<Vec<_>>(),
@@ -355,8 +381,9 @@ mod tests {
         let source = MediaSource::Http("https://media.example/live".into());
         let mut state = State::new(c"Live", None, &source, 0);
         state.command(true, b"Quit", None, 0);
+        let track_id = state.track_id.clone();
         for _ in 0..COMMAND_CAPACITY {
-            state.command(false, b"SetPosition", Some(TRACK_ID), 0);
+            state.command(false, b"SetPosition", Some(&track_id), 0);
         }
         assert_eq!(state.commands.pop_front(), Some(MprisCommand::Quit));
         assert!(state.commands.is_empty());
@@ -395,7 +422,8 @@ mod tests {
         assert_eq!(state.commands.len(), COMMAND_CAPACITY);
         assert_eq!(state.commands.pop_front(), Some(MprisCommand::Seek(16)));
         state.commands.clear();
-        state.command(false, b"SetPosition", Some(TRACK_ID), 20);
+        let track_id = state.track_id.clone();
+        state.command(false, b"SetPosition", Some(&track_id), 20);
         state.command(true, b"Quit", None, 0);
         assert_eq!(
             state.commands.pop_front(),

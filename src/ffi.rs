@@ -1,6 +1,8 @@
 // Stable Rust declarations for the public C compatibility layer.
 // Keep these signatures in sync with the corresponding headers in native/.
 
+pub const UP_MOD_CTRL: u16 = 2;
+pub const UP_MOD_SHIFT: u16 = 1;
 pub const UP_MOUSE_BUTTON_LEFT: u32 = 1;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -383,6 +385,8 @@ pub const UpEventType_UP_EVENT_MOUSE_BUTTON_UP: UpEventType = 9;
 pub const UpEventType_UP_EVENT_KEY_DOWN: UpEventType = 10;
 pub const UpEventType_UP_EVENT_MOUSE_LEAVE: UpEventType = 11;
 pub const UpEventType_UP_EVENT_TEXT_INPUT: UpEventType = 12;
+pub const UpEventType_UP_EVENT_DROP_FILE: UpEventType = 13;
+pub const UpEventType_UP_EVENT_DROP_TEXT: UpEventType = 14;
 pub type UpEventType = ::std::os::raw::c_uint;
 pub const UpKey_UP_KEY_OTHER: UpKey = 0;
 pub const UpKey_UP_KEY_Q: UpKey = 1;
@@ -410,6 +414,8 @@ pub const UpKey_UP_KEY_BACKSPACE: UpKey = 22;
 pub const UpKey_UP_KEY_Y: UpKey = 23;
 pub const UpKey_UP_KEY_N: UpKey = 24;
 pub const UpKey_UP_KEY_U: UpKey = 25;
+pub const UpKey_UP_KEY_O: UpKey = 26;
+pub const UpKey_UP_KEY_V: UpKey = 27;
 pub type UpKey = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -423,6 +429,7 @@ pub struct UpEvent {
     pub clicks: u8,
     pub modifiers: u16,
     pub text: [::std::os::raw::c_char; 32],
+    pub drop_data: *const std::ffi::c_char,
 }
 unsafe extern "C" {
     pub fn up_platform_init() -> ::std::os::raw::c_int;
@@ -438,6 +445,17 @@ unsafe extern "C" {
     pub fn up_platform_delay(milliseconds: u32);
 }
 unsafe extern "C" {
+    pub fn up_platform_wait(milliseconds: i32);
+    pub fn up_platform_stop_process_group(leader: u32) -> std::ffi::c_int;
+    pub fn up_clipboard_text() -> *mut std::ffi::c_char;
+    pub fn up_clipboard_free(text: *mut std::ffi::c_char);
+    pub fn up_window_choose_file(
+        window: *mut UpWindow,
+        callback: unsafe extern "C" fn(*mut std::ffi::c_void, *const *const std::ffi::c_char, i32),
+        data: *mut std::ffi::c_void,
+    );
+    pub fn up_window_set_title(window: *mut UpWindow, title: *const std::ffi::c_char);
+    pub fn up_window_set_launcher(window: *mut UpWindow, active: i32);
     pub fn up_platform_poll_event(event: *mut UpEvent) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
@@ -453,7 +471,7 @@ unsafe extern "C" {
     -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
-    pub fn up_platform_start_text_input(started: ::std::os::raw::c_int);
+    pub fn up_platform_start_text_input(window: *mut UpWindow, started: ::std::os::raw::c_int);
 }
 unsafe extern "C" {
     pub fn up_window_create(
@@ -749,6 +767,7 @@ unsafe extern "C" {
 
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
+    pub fn up_video_renderer_native_end(renderer: *mut UpVideoRenderer);
     pub fn up_video_renderer_native_begin(
         renderer: *mut UpVideoRenderer,
         path: *const std::ffi::c_char,

@@ -4,8 +4,20 @@
 
 ## Opening media
 
-On macOS, open the app or use Finder’s **Open With** menu. **Command+O** opens
-another video, replacing the current one.
+On Linux, start Undefined Player from the desktop or run `undefined-player`
+without a source. Choose **Open file** or **Paste URL**, or drag a video onto
+the window. **Enter** opens the file chooser. On macOS, launching the app
+opens the native file chooser. Finder’s **Open With** works too.
+
+To replace a video, drop another file or link onto the window, use the
+command palette, or press **Ctrl+O** or **Ctrl+V** (**Command+O** or
+**Command+V** on macOS). Paste accepts a single HTTP(S) URL or `yt:` shortcut.
+The player only reads the clipboard when you request a paste.
+
+The current video keeps playing while the next source opens. **Esc** cancels
+the pending open. If opening fails, you can try another file or link without
+losing your place. The latest request wins. The window, fullscreen state and
+mute setting carry over to the next video.
 
 From the command line:
 
@@ -32,6 +44,9 @@ Add `--debug` for decoder/platform diagnostics or `--perf` for playback statisti
 
 | Key | Action |
 | --- | --- |
+| Ctrl+O | Open file |
+| Ctrl+V | Play a link from the clipboard |
+| Esc | Cancel a pending open, close the command palette or exit the idle launcher |
 | Space | Pause/resume |
 | F | Fullscreen |
 | Left / Right | Seek −10 / +10 seconds |

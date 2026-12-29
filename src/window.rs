@@ -51,6 +51,7 @@ impl Drop for IdleCursor {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Action {
+    Open(crate::app::OpenAction),
     CycleAudio,
     CycleSubtitles,
     Quit,
@@ -73,6 +74,7 @@ pub(crate) enum Action {
 
 pub(crate) fn action_shortcut(action: &Action) -> &'static str {
     match action {
+        Action::Open(action) => action.shortcut(),
         Action::CycleAudio => "A",
         Action::CycleSubtitles => "J",
         Action::Quit => "Q",
@@ -360,4 +362,80 @@ impl Drop for WindowShape<'_> {
     fn drop(&mut self) {
         unsafe { ffi::up_wayland_input_destroy(self.native) };
     }
+}
+
+/// Shared by the overlay and both native drag handlers. Layout coordinates
+/// are relative to the center of the display area, in logical pixels.
+pub(crate) struct LauncherLayout {
+    center: [f32; 2],
+    scale: f32,
+}
+
+impl LauncherLayout {
+    pub(crate) fn new(dimensions: WindowDimensions) -> Self {
+        let w = dimensions.pixel_width as f32;
+        let h = dimensions.pixel_height as f32;
+        let scale = (w / dimensions.logical_width.max(1) as f32)
+            .min(w / 536.0)
+            .min(h / 312.0)
+            .max(0.0);
+        Self {
+            center: [w * 0.5, h * 0.5 + 8.0 * scale],
+            scale,
+        }
+    }
+
+    pub(crate) fn rect(&self, x: f32, y: f32, w: f32, h: f32) -> [f32; 4] {
+        let [cx, cy] = self.center;
+        [
+            (cx + x * self.scale).round(),
+            (cy + y * self.scale).round(),
+            (cx + (x + w) * self.scale).round(),
+            (cy + (y + h) * self.scale).round(),
+        ]
+    }
+
+    pub(crate) fn button(&self, action: crate::app::OpenAction) -> [f32; 4] {
+        let left = match action {
+            crate::app::OpenAction::File => -248.0,
+            crate::app::OpenAction::Paste => 8.0,
+        };
+        self.rect(left, -10.0, 240.0, 56.0)
+    }
+}
+
+impl WindowDimensions {
+    pub(crate) fn launcher_action(self, x: f32, y: f32) -> Option<crate::app::OpenAction> {
+        use crate::app::OpenAction;
+        if self.logical_width <= 0 || self.logical_height <= 0 {
+            return None;
+        }
+        let x = x * self.pixel_width as f32 / self.logical_width as f32;
+        let y = y * self.pixel_height as f32 / self.logical_height as f32;
+        let layout = LauncherLayout::new(self);
+        [OpenAction::File, OpenAction::Paste]
+            .into_iter()
+            .find(|action| {
+                let [l, t, r, b] = layout.button(*action);
+                (l..r).contains(&x) && (t..b).contains(&y)
+            })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn up_launcher_hit(
+    x: f64,
+    y: f64,
+    logical_width: i32,
+    logical_height: i32,
+    pixel_width: i32,
+    pixel_height: i32,
+) -> i32 {
+    let dimensions = WindowDimensions {
+        logical_width,
+        logical_height,
+        pixel_width,
+        pixel_height,
+    };
+    i32::from(dimensions.launcher_action(x as f32, y as f32).is_some())
 }

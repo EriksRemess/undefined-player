@@ -41,6 +41,17 @@ fn child(case: &str) {
 }
 
 #[test]
+fn background_opens_only_deliver_the_latest_valid_request() {
+    child("open-session");
+}
+
+#[test]
+#[ignore = "requires a loopback HTTP listener"]
+fn stalled_open_can_be_replaced_without_waiting_for_a_response() {
+    child("open-stalled");
+}
+
+#[test]
 fn changing_audio_format_is_safe() {
     child("changing-audio");
 }
@@ -356,6 +367,98 @@ fn playback_child() {
     let _sdl = Sdl;
     let fixture = Fixture::new();
     match case.as_str() {
+        "open-session" | "open-stalled" => {
+            use crate::{
+                loader::{Loader, Opened},
+                source::MediaSource,
+            };
+            fn finish(loader: &mut Loader) -> crate::Result<Opened> {
+                let start = Instant::now();
+                loop {
+                    if let Some(result) = loader.poll() {
+                        assert!(!loader.busy());
+                        return result;
+                    }
+                    assert!(start.elapsed() < Duration::from_secs(5), "open timed out");
+                    thread::sleep(Duration::from_millis(2));
+                }
+            }
+            let source = MediaSource::File(fixture.generate(
+                &[
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=s=64x64:r=10:d=2",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=duration=2",
+                    "-c:v",
+                    "mpeg4",
+                    "-c:a",
+                    "aac",
+                ],
+                "first.mkv",
+            ));
+            let second = MediaSource::File(fixture.generate(
+                &[
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=s=80x48:r=12:d=1",
+                    "-c:v",
+                    "mpeg4",
+                ],
+                "second.mkv",
+            ));
+            let mut loader = unsafe { Loader::new(None, false) };
+            if case == "open-stalled" {
+                use std::net::TcpListener;
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                listener.set_nonblocking(true).unwrap();
+                loader.request(MediaSource::Http(format!(
+                    "http://{}/wait.mp4",
+                    listener.local_addr().unwrap()
+                )));
+                assert!(loader.poll().is_none());
+                let start = Instant::now();
+                let _connection = loop {
+                    if let Ok(stream) = listener.accept() {
+                        break stream;
+                    }
+                    assert!(start.elapsed() < Duration::from_secs(3));
+                    thread::sleep(Duration::from_millis(5));
+                };
+                loader.request(second.clone());
+                assert_eq!(finish(&mut loader).unwrap().source, second);
+                return;
+            }
+            loader.request(source.clone());
+            assert!(loader.busy());
+            let first = finish(&mut loader).unwrap();
+            assert_eq!(first.media.video_queue[0].dimensions(), (64, 64));
+            let bad = fixture.0.join("not-video");
+            std::fs::write(&bad, b"not a video").unwrap();
+            loader.request(MediaSource::File(bad));
+            assert!(finish(&mut loader).is_err());
+            assert!(
+                first
+                    .media
+                    .interrupt_token()
+                    .load(std::sync::atomic::Ordering::Acquire)
+            );
+            assert_eq!(first.media.video_queue[0].dimensions(), (64, 64));
+
+            loader.request(source.clone());
+            assert!(loader.poll().is_none());
+            loader.cancel();
+            assert!(!loader.busy());
+            loader.request(source);
+            loader.request(second.clone());
+            let replacement = finish(&mut loader).unwrap();
+            assert_eq!(replacement.source, second);
+            assert_eq!(replacement.media.video_queue[0].dimensions(), (80, 48));
+        }
         "damaged-video"
         | "damaged-video-silent"
         | "damaged-video-startup"
@@ -487,7 +590,8 @@ fn playback_child() {
 
             let url = env::var("UP_TEST_URL").expect("UP_TEST_URL is set");
             let source = crate::source::MediaSource::from_argument(url.into()).unwrap();
-            let source = crate::youtube::resolve(source).unwrap();
+            let source =
+                crate::youtube::resolve(source, &std::sync::atomic::AtomicBool::new(true)).unwrap();
             let mut media = unsafe { Media::open(&source, None, false) }.unwrap();
             unsafe { media.fill_initial_queues() }.unwrap();
             let origin = media.first_video_pts.unwrap();
@@ -1898,10 +2002,9 @@ fn playback_child() {
                 assert!(unsafe { media.audio_full() });
                 // A resume prompt must be drawable while this audio remains
                 // paused: the decoder cannot produce its first picture yet.
-                let background =
-                    crate::playback::resume_background(true, !media.video_queue.is_empty())
-                        .unwrap()
-                        .unwrap();
+                let background = crate::playback::startup_background(!media.video_queue.is_empty())
+                    .unwrap()
+                    .unwrap();
                 assert_eq!(background.dimensions(), (16, 16));
                 let info = unsafe { VideoInfo::inspect(&media, ptr::null()) };
                 assert!(info.lines[1].contains("64X64"));

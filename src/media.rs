@@ -127,13 +127,9 @@ impl Media {
     }
 
     #[cfg(target_os = "macos")]
-    pub(crate) unsafe fn try_native_playback(
-        &mut self,
-        source: &crate::source::MediaSource,
-        renderer: &mut crate::renderer::Renderer<'_>,
-    ) -> Result<()> {
+    pub(crate) fn prefers_native(&self, source: &crate::source::MediaSource) -> bool {
         let Some(path) = source.local_path() else {
-            return Ok(());
+            return false;
         };
         let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
         let width = unsafe { ffi::up_av_decoder_width(self.video.as_ptr()) };
@@ -144,20 +140,25 @@ impl Media {
                 self.video.stream_index as u32,
             ))
         };
-        if i64::from(width) * i64::from(height) <= 3840 * 2160
-            || codec != c"av1"
-            || !["mp4", "mov", "m4v"]
+        i64::from(width) * i64::from(height) > 3840 * 2160
+            && codec == c"av1"
+            && ["mp4", "mov", "m4v"]
                 .iter()
                 .any(|ext| extension.eq_ignore_ascii_case(ext))
-            || !self.subtitle_tracks.is_empty()
-            || self.audio_tracks.len() > 1
-            || self
+            && self.subtitle_tracks.is_empty()
+            && self.audio_tracks.len() <= 1
+            && self
                 .audio_tracks
                 .first()
-                .is_some_and(|track| track.label.codec != "AAC")
-        {
-            return Ok(());
-        }
+                .is_none_or(|track| track.label.codec == "AAC")
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) unsafe fn try_native_playback(
+        &mut self,
+        source: &crate::source::MediaSource,
+        renderer: &mut crate::renderer::Renderer<'_>,
+    ) -> Result<()> {
         let frame = unsafe { ffi::up_av_decoder_placeholder(self.video.as_ptr()) };
         if frame.is_null() {
             return Err("could not allocate native playback geometry".into());
@@ -196,6 +197,7 @@ impl Media {
     /// SDL must remain initialized until this session is dropped. Any supplied
     /// hardware device must be valid, support synchronized decoder access, and
     /// remain alive until this session and its output frames are dropped.
+    #[cfg(test)]
     pub(crate) unsafe fn open<S: MediaInput + ?Sized>(
         source: &S,
         hardware_device: Option<*mut c_void>,
@@ -1123,6 +1125,9 @@ impl Media {
             && !self.eof
             && (self.can_decode_without_reading() || !unsafe { self.audio_full() })
         {
+            if !self.interrupt.load(Ordering::Acquire) {
+                return Err("opening cancelled".into());
+            }
             unsafe { self.fill_queues()? };
         }
         Ok(())

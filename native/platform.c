@@ -1,3 +1,7 @@
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "platform.h"
 #include "input_geometry.h"
 
@@ -7,6 +11,7 @@
 #include "app_macos.h"
 #endif
 
+#include <signal.h>
 #include <stdlib.h>
 
 #define WINDOW(value) ((SDL_Window *) (value))
@@ -56,6 +61,8 @@ static enum UpKey translate_key(SDL_Keycode key)
     case SDLK_Y: return UP_KEY_Y;
     case SDLK_N: return UP_KEY_N;
     case SDLK_U: return UP_KEY_U;
+    case SDLK_O: return UP_KEY_O;
+    case SDLK_V: return UP_KEY_V;
     default:
         return UP_KEY_OTHER;
     }
@@ -114,6 +121,8 @@ static void update_window_drag(const SDL_Event *event)
             up_input_hit_test_rounded(event->button.x, event->button.y, w, h, pw, ph,
                 SDL_GetFloatProperty(SDL_GetWindowProperties(window), UP_CORNER_RADIUS_PROPERTY, 0)) != UP_HIT_CONTENT)
             return;
+        if (SDL_GetBooleanProperty(SDL_GetWindowProperties(window), UP_LAUNCHER_PROPERTY, false) &&
+            up_launcher_hit(event->button.x, event->button.y, w, h, pw, ph)) return;
         if (!SDL_GetWindowPosition(window, &window_drag.window_x, &window_drag.window_y)) return;
         // Anchor to the press event, not the current pointer position: an
         // entire quick drag may already be queued by the time SDL polls it.
@@ -151,6 +160,10 @@ int up_platform_init(void)
     // temporarily. Desktop fullscreen keeps their physical size stable.
     SDL_SetHint(SDL_HINT_VIDEO_MAC_FULLSCREEN_SPACES, "0");
 #endif
+#ifdef __linux__
+    SDL_SetHint(SDL_HINT_APP_ID, "undefined-player");
+    SDL_SetHint(SDL_HINT_APP_NAME, "Undefined Player");
+#endif
     const bool initialized = SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO);
 #ifdef __APPLE__
     if (initialized) up_mac_app_init();
@@ -181,6 +194,34 @@ const char *up_platform_audio_driver(void)
 void up_platform_delay(uint32_t milliseconds)
 {
     SDL_Delay(milliseconds);
+}
+
+void up_platform_wait(int milliseconds)
+{
+    SDL_WaitEventTimeout(NULL, milliseconds);
+}
+
+int up_platform_stop_process_group(uint32_t leader)
+{
+    return leader > 1 && leader <= INT32_MAX && kill(-(int32_t) leader, SIGKILL) == 0;
+}
+
+char *up_clipboard_text(void) { return SDL_GetClipboardText(); }
+void up_clipboard_free(char *text) { SDL_free(text); }
+
+void up_window_choose_file(UpWindow *window, SDL_DialogFileCallback callback, void *data)
+{
+    SDL_ShowOpenFileDialog(callback, data, WINDOW(window), NULL, 0, NULL, false);
+}
+
+void up_window_set_title(UpWindow *window, const char *title)
+{
+    SDL_SetWindowTitle(WINDOW(window), title);
+}
+
+void up_window_set_launcher(UpWindow *window, int active)
+{
+    SDL_SetBooleanProperty(SDL_GetWindowProperties(WINDOW(window)), UP_LAUNCHER_PROPERTY, active != 0);
 }
 
 int up_platform_poll_event(UpEvent *event)
@@ -240,6 +281,18 @@ int up_platform_poll_event(UpEvent *event)
         if (native.key.mod & SDL_KMOD_GUI) event->modifiers |= UP_MOD_CTRL;
 #endif
         break;
+    case SDL_EVENT_DROP_FILE:
+#ifdef __APPLE__
+        // The bundle's Finder event watch has already queued this file.
+        if (up_mac_app_is_bundle()) break;
+#endif
+        event->type = UP_EVENT_DROP_FILE;
+        event->drop_data = native.drop.data;
+        break;
+    case SDL_EVENT_DROP_TEXT:
+        event->type = UP_EVENT_DROP_TEXT;
+        event->drop_data = native.drop.data;
+        break;
     case SDL_EVENT_TEXT_INPUT:
         event->type = UP_EVENT_TEXT_INPUT;
         SDL_strlcpy(event->text, native.text.text, sizeof(event->text));
@@ -270,10 +323,10 @@ int up_window_can_hide_cursor(UpWindow *window)
            SDL_GetMouseState(NULL, NULL) == 0;
 }
 
-void up_platform_start_text_input(int started)
+void up_platform_start_text_input(UpWindow *window, int started)
 {
-    if (started) SDL_StartTextInput(SDL_GetKeyboardFocus());
-    else SDL_StopTextInput(SDL_GetKeyboardFocus());
+    if (started) SDL_StartTextInput(WINDOW(window));
+    else SDL_StopTextInput(WINDOW(window));
 }
 
 UpWindow *up_window_create(const char *title, int width, int height)

@@ -2,7 +2,14 @@
 use crate::Result;
 use crate::metadata::single_line_metadata;
 use crate::source::MediaSource;
-use std::process::Command;
+use std::io::{self, Read};
+use std::os::unix::process::CommandExt;
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::{thread, time::Duration};
+
+pub(crate) const MISSING_RESOLVER: &str =
+    "YouTube playback requires yt-dlp. Install it and make sure it is on PATH.";
 
 pub(crate) fn is_youtube_url(url: &str) -> bool {
     let Some((scheme, rest)) = url.split_once("://") else {
@@ -116,7 +123,55 @@ fn resolved_source(url: String, output: &str) -> Result<MediaSource> {
     })
 }
 
-pub(crate) fn resolve(source: MediaSource) -> Result<MediaSource> {
+fn run_resolver(command: &mut Command, running: &AtomicBool) -> io::Result<Output> {
+    let mut child = command
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    // Drain both pipes while watching for cancellation, even when yt-dlp
+    // produces enough diagnostics to fill the pipe before it exits.
+    thread::scope(|scope| {
+        fn drain(mut pipe: impl Read) -> io::Result<Vec<u8>> {
+            let mut bytes = Vec::new();
+            pipe.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        }
+        let out = child.stdout.take().unwrap();
+        let err = child.stderr.take().unwrap();
+        let read_out = scope.spawn(move || drain(out));
+        let read_err = scope.spawn(move || drain(err));
+        let status = loop {
+            if !running.load(Ordering::Acquire) {
+                // Helpers can keep the pipes open after the resolver exits.
+                // Keep the group leader unreaped until both pipes close so
+                // its process ID cannot be reused during cancellation.
+                if unsafe { crate::ffi::up_platform_stop_process_group(child.id()) } == 0 {
+                    let _ = child.kill();
+                }
+                child.wait()?;
+                return Err(io::Error::other("opening cancelled"));
+            }
+            if read_out.is_finished()
+                && read_err.is_finished()
+                && let Some(status) = child.try_wait()?
+            {
+                break status;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        let stdout = read_out.join().unwrap()?;
+        let stderr = read_err.join().unwrap()?;
+        Ok(Output {
+            status,
+            stdout,
+            stderr,
+        })
+    })
+}
+
+pub(crate) fn resolve(source: MediaSource, running: &AtomicBool) -> Result<MediaSource> {
     let MediaSource::Http(url) = &source else {
         return Ok(source);
     };
@@ -124,48 +179,49 @@ pub(crate) fn resolve(source: MediaSource) -> Result<MediaSource> {
         return Ok(source);
     }
     eprintln!("YouTube: resolving video with yt-dlp…");
-    let output = Command::new("yt-dlp")
-        .args([
-            "--ignore-config",
-            "--no-playlist",
-            "--playlist-items",
-            "1",
-            "--simulate",
-            "--no-progress",
-            "--socket-timeout",
-            "15",
-            "--retries",
-            "2",
-            "--extractor-retries",
-            "2",
-            "-f",
-            "bestvideo[protocol^=m3u8]/best[protocol^=m3u8]/best[protocol^=http]",
-            "--print",
-            "%(manifest_url)s",
-            "--print",
-            "%(url)s",
-            "--print",
-            "%(acodec)s",
-            "--print",
-            "%(title)j",
-            "--print",
-            "%(channel,uploader|)j",
-            "--print",
-            "%(id)s",
-            "--print",
-            "%(live_status)s",
-            "--",
-        ])
-        .arg(url)
-        .output()
-        .map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                "YouTube playback requires yt-dlp; install it and make sure it is on PATH"
-                    .to_owned()
-            } else {
-                format!("could not start yt-dlp: {error}")
-            }
-        })?;
+    let output = run_resolver(
+        Command::new("yt-dlp")
+            .args([
+                "--ignore-config",
+                "--no-playlist",
+                "--playlist-items",
+                "1",
+                "--simulate",
+                "--no-progress",
+                "--socket-timeout",
+                "15",
+                "--retries",
+                "2",
+                "--extractor-retries",
+                "2",
+                "-f",
+                "bestvideo[protocol^=m3u8]/best[protocol^=m3u8]/best[protocol^=http]",
+                "--print",
+                "%(manifest_url)s",
+                "--print",
+                "%(url)s",
+                "--print",
+                "%(acodec)s",
+                "--print",
+                "%(title)j",
+                "--print",
+                "%(channel,uploader|)j",
+                "--print",
+                "%(id)s",
+                "--print",
+                "%(live_status)s",
+                "--",
+            ])
+            .arg(url),
+        running,
+    )
+    .map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            MISSING_RESOLVER.to_owned()
+        } else {
+            format!("could not start yt-dlp: {error}")
+        }
+    })?;
     if !output.status.success() {
         let details = String::from_utf8_lossy(&output.stderr);
         let message = details
@@ -208,6 +264,22 @@ pub(crate) fn playback_error(error: &str) -> String {
 mod tests {
     use super::*;
     use crate::source::MediaInput;
+
+    #[test]
+    fn cancelling_resolver_stops_helpers_that_inherit_output_pipes() {
+        let running = AtomicBool::new(true);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(100));
+                running.store(false, Ordering::Release);
+            });
+            let started = std::time::Instant::now();
+            let error = run_resolver(Command::new("sh").args(["-c", "sleep 6 & wait"]), &running)
+                .unwrap_err();
+            assert!(started.elapsed() < Duration::from_secs(4));
+            assert_eq!(error.to_string(), "opening cancelled");
+        });
+    }
 
     #[test]
     fn recognizes_youtube_hosts_without_matching_lookalikes() {

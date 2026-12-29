@@ -20,6 +20,8 @@ enum UpEventType {
     UP_EVENT_KEY_DOWN,
     UP_EVENT_MOUSE_LEAVE,
     UP_EVENT_TEXT_INPUT,
+    UP_EVENT_DROP_FILE,
+    UP_EVENT_DROP_TEXT,
 };
 
 enum UpKey {
@@ -49,6 +51,8 @@ enum UpKey {
     UP_KEY_Y,
     UP_KEY_N,
     UP_KEY_U,
+    UP_KEY_O,
+    UP_KEY_V,
 };
 
 typedef struct UpEvent {
@@ -61,6 +65,7 @@ typedef struct UpEvent {
     uint8_t clicks;
     uint16_t modifiers;
     char text[32];
+    const char *drop_data; // SDL-owned until the next event pump.
 } UpEvent;
 
 enum UpModifier {
@@ -75,11 +80,18 @@ void up_platform_quit(void);
 const char *up_platform_error(void);
 const char *up_platform_audio_driver(void);
 void up_platform_delay(uint32_t milliseconds);
+void up_platform_wait(int milliseconds);
+int up_platform_stop_process_group(uint32_t leader);
+char *up_clipboard_text(void);
+void up_clipboard_free(char *text);
+void up_window_choose_file(UpWindow *window, void (*callback)(void *, const char *const *, int), void *data);
+void up_window_set_title(UpWindow *window, const char *title);
+void up_window_set_launcher(UpWindow *window, int active);
 int up_platform_poll_event(UpEvent *event);
 void up_platform_capture_mouse(int captured);
 int up_platform_show_cursor(int visible);
 int up_window_can_hide_cursor(UpWindow *window);
-void up_platform_start_text_input(int started);
+void up_platform_start_text_input(UpWindow *window, int started);
 
 UpWindow *up_window_create(const char *title, int width, int height);
 void up_window_destroy(UpWindow *window);

@@ -43,6 +43,7 @@ int up_video_renderer_ready(const UpVideoRenderer *renderer);
 void *up_video_renderer_device(UpVideoRenderer *renderer);
 #ifdef __APPLE__
 // The renderer owns the returned playback object; callers borrow it on the main thread.
+void up_video_renderer_native_end(UpVideoRenderer *renderer);
 void *up_video_renderer_native_begin(UpVideoRenderer *renderer, const char *path);
 #endif
 // Returns 0 on success, 1 if corner compositing is unavailable, -1 on failure.

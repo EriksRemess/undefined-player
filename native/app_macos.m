@@ -74,6 +74,9 @@ char *up_mac_app_take_file(void)
     }
 }
 
+void up_mac_app_open_file(void) { [fileMenu openDocument:nil]; }
+bool up_mac_app_choosing_file(void) { return openPanel != nil; }
+
 char *up_mac_app_choose_file(void)
 {
     @autoreleasepool {

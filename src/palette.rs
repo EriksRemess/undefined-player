@@ -146,6 +146,8 @@ impl Palette {
     fn all_rows(audio: bool, subtitles: bool) -> Vec<PaletteRow> {
         let mut rows = vec![
             (Action::TogglePause, "Play / Pause"),
+            (Action::Open(crate::app::OpenAction::File), "Open file..."),
+            (Action::Open(crate::app::OpenAction::Paste), "Paste URL"),
             (Action::PreviousChapter, "Previous chapter"),
             (Action::NextChapter, "Next chapter"),
             (Action::ToggleFullscreen, "Toggle fullscreen"),

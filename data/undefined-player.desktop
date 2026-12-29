@@ -2,7 +2,7 @@
 Type=Application
 Name=Undefined Player
 Comment=Play videos with Vulkan acceleration
-Icon=video-x-generic
+Icon=undefined-player
 Exec=undefined-player %f
 TryExec=undefined-player
 Terminal=false
