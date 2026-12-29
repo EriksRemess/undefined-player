@@ -35,6 +35,7 @@ mod read_ahead;
 mod renderer;
 mod resume;
 mod source;
+mod stream;
 mod subtitles;
 mod volume;
 mod window;

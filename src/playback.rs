@@ -266,19 +266,35 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
             .map(|label| (tracks.audio_index, audio_track_count, label)),
     );
     let media_duration = media.duration();
+    let mut stream = crate::stream::Stream::new(&source);
+    let resumable = crate::stream::resumable(&source, media_duration);
+    let recovery = app.recovery.take();
+    let retry_position = recovery
+        .as_ref()
+        .and_then(|state| state.position)
+        .filter(|position| resumable && *position > 0.0);
     let mut resume_session =
         crate::resume::Session::open(&source, media_duration).unwrap_or_else(|error| {
             eprintln!("warning: resume is unavailable: {error}");
             crate::resume::Session::disabled()
         });
-    let mut resume_prompt = resume_session.saved.map(crate::resume::Prompt::new);
+    let mut resume_prompt = if recovery.is_some() {
+        resume_session.choose(true);
+        None
+    } else {
+        resume_session.saved.map(crate::resume::Prompt::new)
+    };
+    let mut paused = resume_prompt.is_some() || recovery.as_ref().is_some_and(|state| state.paused);
+    let mut looping = recovery.as_ref().is_some_and(|state| state.looping);
     let initial_prompt = resume_prompt.as_ref().map(crate::resume::Prompt::text);
     // Clear the previous source even if the new one begins with audio only.
-    let background = startup_background(!media.video_queue.is_empty())?;
+    let mut background = startup_background(!media.video_queue.is_empty())?;
     renderer.update_window_shape(app.shape.as_ref())?;
     let (mut width, mut height) = window.pixel_size()?;
     renderer.resize(width, height)?;
-    if let Some(first_frame) = media.video_queue.front().or(background.as_ref()) {
+    if retry_position.is_none()
+        && let Some(first_frame) = media.video_queue.front().or(background.as_ref())
+    {
         renderer.display(
             VideoFrames {
                 current: first_frame,
@@ -300,7 +316,7 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
         (Some(video), Some(audio)) => video.min(audio),
         (video, audio) => audio.or(video).unwrap_or(0.0),
     };
-    unsafe { media.sync_audio(clock_origin, resume_prompt.is_some())? };
+    unsafe { media.sync_audio(clock_origin, paused || recovery.is_some())? };
     let playback_start = clock_origin;
     let mut chapters =
         unsafe { crate::chapters::Chapters::inspect(media.format, playback_start, media_duration) };
@@ -319,26 +335,30 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
         artwork.as_ref().map(|artwork| artwork.path.as_path()),
     );
     if let Some(mpris) = &mpris {
-        mpris.options(app.volume.percent(), false);
+        mpris.options(app.volume.percent(), looping);
         mpris.navigation(
             chapters.target(0.0, false).is_some(),
             chapters.target(0.0, true).is_some(),
         );
     }
-    let mut external = crate::external::ExternalFiles::new(source.local_path());
+    let embedded_subtitles = tracks.subtitles.len();
+    let mut external = if let Some(state) = recovery {
+        state.restore_subtitles(&mut tracks);
+        state.external
+    } else {
+        crate::external::ExternalFiles::new(source.local_path())
+    };
     let decoder = DecodeWorker::start(media, source, perf_log);
     let mut clock = WallClock::new(clock_origin);
-    clock.set_paused(resume_prompt.is_some());
+    clock.set_paused(paused);
     let mut current_video = None;
     let mut previous_video = None;
     let mut video_queue = VecDeque::new();
     let mut subtitle_queue = VecDeque::new();
-    let mut subtitle_tracks = (0..tracks.subtitles.len())
+    let mut subtitle_tracks = (0..embedded_subtitles)
         .map(|_| SubtitleTrack::default())
         .collect::<Vec<_>>();
     let mut running = true;
-    let mut paused = resume_prompt.is_some();
-    let mut looping = false;
     let mut mpris_stopped = false;
 
     let mut info_visible = false;
@@ -352,7 +372,10 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
     let mut chapter_heading = ChapterHeading::default();
     let mut position_notice = PositionNotice::new();
     let mut scrub_preview = None;
-    let mut seeks = SeekQueue::default();
+    let mut seeks = SeekQueue {
+        position: retry_position,
+        ..Default::default()
+    };
     let mut loop_restart_failed = false;
     let mut pending_seek_anchor = None;
     let mut stats = PresentationStats::new();
@@ -439,7 +462,7 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
                     cursor.activity();
                     top_bar.mouse_activity();
                     redraw = true;
-                    if resume_prompt.is_some() {
+                    if resume_prompt.is_some() || stream.failed {
                         if event.button == ffi::UP_MOUSE_BUTTON_LEFT as u8
                             && window.close_button_contains(event.x, event.y)
                         {
@@ -486,6 +509,37 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
                 }
                 ffi::UpEventType_UP_EVENT_KEY_DOWN => {
                     if !accepts_key_event(event.key, event.repeat != 0, palette.open) {
+                        continue;
+                    }
+                    if !palette.open
+                        && resume_prompt.is_none()
+                        && matches!(event.key, ffi::UpKey_UP_KEY_UP | ffi::UpKey_UP_KEY_DOWN)
+                    {
+                        volume.adjust(if event.key == ffi::UpKey_UP_KEY_UP {
+                            5
+                        } else {
+                            -5
+                        });
+                        show_volume = true;
+                        continue;
+                    }
+                    if stream.failed {
+                        match event.key {
+                            ffi::UpKey_UP_KEY_RETURN => stream.retry(opening, &tracks),
+                            ffi::UpKey_UP_KEY_SPACE => stream.control(
+                                opening,
+                                &tracks,
+                                &mut paused,
+                                &MprisCommand::PlayPause,
+                            ),
+                            ffi::UpKey_UP_KEY_Q | ffi::UpKey_UP_KEY_ESCAPE => running = false,
+                            ffi::UpKey_UP_KEY_F => toggle_fullscreen(window, &mut app.fullscreen)?,
+                            ffi::UpKey_UP_KEY_M => {
+                                volume.toggle();
+                                show_volume = true;
+                            }
+                            _ => {}
+                        }
                         continue;
                     }
                     if let Some(prompt) = &mut resume_prompt {
@@ -629,15 +683,6 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
                             Some(PaletteCommand::Input(_)) | None => continue,
                         }
                     } else {
-                        if matches!(event.key, ffi::UpKey_UP_KEY_UP | ffi::UpKey_UP_KEY_DOWN) {
-                            volume.adjust(if event.key == ffi::UpKey_UP_KEY_UP {
-                                5
-                            } else {
-                                -5
-                            });
-                            show_volume = true;
-                            continue;
-                        }
                         if event.key == ffi::UpKey_UP_KEY_S && event.modifiers == ffi::UP_MOD_SHIFT
                         {
                             opening.choose_file(window, true);
@@ -832,9 +877,12 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
         if let Some(mpris) = &mpris {
             mpris.dispatch();
             while let Some(command) = mpris.take_command() {
-                if resume_prompt.is_some()
+                if (resume_prompt.is_some() || stream.failed)
                     && !matches!(command, MprisCommand::Quit | MprisCommand::SetVolume(_))
                 {
+                    if stream.failed {
+                        stream.control(opening, &tracks, &mut paused, &command);
+                    }
                     continue;
                 }
                 match command {
@@ -921,6 +969,18 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
             break;
         }
         if let Some(next) = opening.poll()? {
+            if std::mem::take(&mut opening.retrying) && resume_prompt.is_none() {
+                app.recovery = Some(crate::stream::Recovery {
+                    position: resumable.then(|| {
+                        (pending_seek_anchor.unwrap_or_else(|| clock.now()) - playback_start)
+                            .max(0.0)
+                    }),
+                    paused,
+                    looping,
+                    tracks,
+                    external,
+                });
+            }
             if palette.open {
                 unsafe { ffi::up_platform_start_text_input(window.as_ptr(), 0) };
             }
@@ -956,8 +1016,9 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
                 redraw = true;
             }
         }
-        decoder.check_error()?;
-        if let Some(result) = decoder.receive_frames(&mut video_queue) {
+        if !stream.failed
+            && let Some(result) = decoder.receive_frames(&mut video_queue)
+        {
             let seek = seeks
                 .active
                 .take()
@@ -1001,13 +1062,14 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
             redraw = true;
         }
 
+        let mut submission = Ok(());
         if let Some(seek) = seeks.start(
             pending_seek_anchor.unwrap_or_else(|| clock.now()),
             playback_start,
             media_duration,
             tracks.audio_index,
         ) {
-            decoder.request_seek(seek.target, seek.audio.map(|change| change.index))?;
+            submission = decoder.request_seek(seek.target, seek.audio.map(|change| change.index));
             position_notice.show(seek.target - playback_start, media_duration);
             redraw = true;
         } else if seeks.position != queued_position
@@ -1016,9 +1078,27 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
             position_notice.show(seek_position(position, media_duration), media_duration);
             redraw = true;
         }
+        if let Err(error) = decoder.check_error().and(submission) {
+            if !stream.network() {
+                return Err(error);
+            }
+            eprintln!("warning: stream playback stopped: {error}");
+            stream.failed = true;
+            decoder.audio_control.pause()?;
+            clock.set_paused(true);
+            seeks = SeekQueue::default();
+            if palette.open {
+                palette.open = false;
+                unsafe { ffi::up_platform_start_text_input(window.as_ptr(), 0) };
+            }
+            if scrub_preview.take().is_some() {
+                unsafe { ffi::up_platform_capture_mouse(0) };
+            }
+            position_notice = PositionNotice::new();
+            redraw = true;
+        }
         let seeking = seeks.active.is_some();
-        clock.set_paused(paused || seeking);
-        if !seeking {
+        if !seeking && !stream.failed {
             decoder.receive_subtitles(&mut subtitle_queue)?;
         }
         while let Some(subtitle) = subtitle_queue.pop_front() {
@@ -1029,6 +1109,7 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
         }
 
         if !seeking
+            && !stream.failed
             && let Some(target) = pending_seek_anchor
             && let Some(playback_target) = decoder.seek_anchor(
                 current_video.as_ref(),
@@ -1046,7 +1127,12 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
         // this machine), so the continuous audio-anchored wall clock is used
         // for video presentation instead of the quantized queue counter.
         let mut playback_time = pending_seek_anchor.unwrap_or_else(|| clock.now());
-        if !seeking && let Some(mut media) = decoder.try_lock()? {
+        let mut decoder_busy = true;
+        if !seeking
+            && !stream.failed
+            && let Some(mut media) = decoder.try_lock()?
+        {
+            decoder_busy = false;
             unsafe { media.sync_audio(playback_time, paused || pending_seek_anchor.is_some())? };
             if !paused
                 && pending_seek_anchor.is_none()
@@ -1072,11 +1158,29 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
                 video_info_pending = false;
             }
         }
-        if !seeking && pending_seek_anchor.is_none() {
+        // The worker can be blocked inside FFmpeg while SDL consumes the
+        // remaining audio. Freeze only once both presentation queues run dry.
+        let starved = stream.network()
+            && !stream.failed
+            && !paused
+            && !seeking
+            && pending_seek_anchor.is_none()
+            && decoder_busy
+            && video_queue.is_empty()
+            && current_video
+                .as_ref()
+                .is_none_or(|frame| playback_time >= frame.frame.pts + frame.frame.duration)
+            && !decoder.audio_control.playing()?;
+        clock.set_paused(paused || seeking || stream.failed || starved);
+        redraw |= stream.update(
+            starved || seeking || pending_seek_anchor.is_some(),
+            Instant::now(),
+        );
+        if !stream.failed && !seeking && pending_seek_anchor.is_none() {
             resume_session.observe(playback_time - playback_start);
         }
         if let Some(mpris) = &mpris {
-            let status = if mpris_stopped {
+            let status = if stream.failed || mpris_stopped {
                 PlaybackStatus::Stopped
             } else if paused {
                 PlaybackStatus::Paused
@@ -1104,7 +1208,7 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
             redraw |= external.tracks[index].update(playback_time - playback_start);
         }
 
-        if paused || seeking {
+        if paused || seeking || stream.failed {
             last_video_presented = None;
         } else {
             let mut due_frames = 0;
@@ -1176,6 +1280,13 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
         if let Some(frame) = current_video.as_ref().map(|queued| &queued.frame) {
             redraw |= renderer.update_autocrop(frame, paused);
         }
+        if stream.message().is_some()
+            && current_video.is_none()
+            && previous_video.is_none()
+            && background.is_none()
+        {
+            background = Some(VideoFrame::black()?);
+        }
         if redraw
             && let Some(frame) = current_video
                 .as_ref()
@@ -1196,19 +1307,22 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
             let persistent_position = (position_notice.text.is_none()
                 && (info_visible || controls_visible))
                 .then(|| timeline_text(playback_time - playback_start, media_duration));
-            let position = if opening.busy() {
+            let position = if opening.retrying {
+                Some(c"RECONNECTING...   ESC TO CANCEL")
+            } else if opening.busy() {
                 Some(c"OPENING...   ESC TO CANCEL")
             } else {
                 position_notice
                     .text
                     .as_deref()
+                    .or_else(|| stream.message())
                     .or(persistent_position.as_deref())
             };
             let position_alpha = if opening.busy() {
                 1.0
             } else if position_notice.text.is_some() {
                 position_notice.alpha
-            } else if info_visible {
+            } else if stream.message().is_some() || info_visible {
                 1.0
             } else if controls_visible {
                 top_bar.alpha
@@ -1237,7 +1351,10 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
                 .and_then(|index| chapters.label(index))
                 .unwrap_or(&title);
             let palette_text = palette.open.then(|| palette.display(&tracks));
-            let prompt_text = resume_prompt.as_ref().map(crate::resume::Prompt::text);
+            let prompt_text = resume_prompt
+                .as_ref()
+                .filter(|_| !stream.failed)
+                .map(crate::resume::Prompt::text);
             let display_started = Instant::now();
             renderer.display(
                 VideoFrames {
@@ -1348,7 +1465,10 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
             report_max_frame_gap = Duration::ZERO;
         }
 
-        let playback_finished = if !seeking && let Some(media) = decoder.try_lock()? {
+        let playback_finished = if !stream.failed
+            && !seeking
+            && let Some(media) = decoder.try_lock()?
+        {
             if native_playback {
                 // AVPlayer owns the final frame. The geometry placeholder may
                 // be timestamped within 100 ms of EOF after a seek.

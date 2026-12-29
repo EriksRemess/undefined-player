@@ -1,6 +1,7 @@
 //! Prepare a replacement without tearing down the current playback session.
 use crate::{
-    Result, audio::AudioControl, config::Config, media::Media, source::MediaSource, youtube,
+    Result, audio::AudioControl, config::Config, media::Media, metadata::TrackLabel,
+    source::MediaSource, youtube,
 };
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -22,7 +23,13 @@ struct Device(Option<*mut c_void>);
 unsafe impl Send for Device {}
 
 impl Device {
-    fn open(self, source: MediaSource, perf: bool, running: Arc<AtomicBool>) -> Result<Opened> {
+    fn open(
+        self,
+        source: MediaSource,
+        audio: Option<(usize, TrackLabel)>,
+        perf: bool,
+        running: Arc<AtomicBool>,
+    ) -> Result<Opened> {
         if let Some(path) = source.local_path()
             && !path.is_file()
         {
@@ -37,7 +44,7 @@ impl Device {
             let mut media = unsafe {
                 Media::open_with_controls(&source, self.0, perf, running, AudioControl::default())?
             };
-            unsafe { media.prefer_initial_audio_language(&config.preferred_audio_language) };
+            unsafe { media.prefer_initial_audio(&config.preferred_audio_language, audio.as_ref()) };
             // AVPlayer must attach its layer on the main thread before decoding.
             #[cfg(target_os = "macos")]
             if media.prefers_native(&source) {
@@ -72,11 +79,16 @@ pub(crate) fn buffer(
             return Err(error);
         }
         eprintln!("warning: hardware decoding failed ({error}); restarting with software decoding");
+        let index = media.selected_audio_track;
+        let audio = media
+            .audio_tracks
+            .get(index)
+            .map(|track| (index, track.label.clone()));
         drop(media);
         media = unsafe {
             Media::open_with_controls(source, None, perf, running, AudioControl::default())?
         };
-        unsafe { media.prefer_initial_audio_language(&config.preferred_audio_language) };
+        unsafe { media.prefer_initial_audio(&config.preferred_audio_language, audio.as_ref()) };
         unsafe { media.fill_initial_queues()? };
     }
     if media.video_queue.is_empty() && media.eof {
@@ -90,11 +102,16 @@ struct Job {
     thread: JoinHandle<Result<Opened>>,
 }
 
+struct Request {
+    source: MediaSource,
+    audio: Option<(usize, TrackLabel)>,
+}
+
 pub(crate) struct Loader {
     device: Device,
     perf: bool,
     job: Option<Job>,
-    pending: Option<MediaSource>,
+    pending: Option<Request>,
 }
 
 impl Loader {
@@ -119,8 +136,16 @@ impl Loader {
     }
 
     pub(crate) fn request(&mut self, source: MediaSource) {
+        self.request_with_audio(source, None);
+    }
+
+    pub(crate) fn request_with_audio(
+        &mut self,
+        source: MediaSource,
+        audio: Option<(usize, TrackLabel)>,
+    ) {
         self.cancel();
-        self.pending = Some(source);
+        self.pending = Some(Request { source, audio });
     }
 
     pub(crate) fn cancel(&mut self) {
@@ -146,14 +171,14 @@ impl Loader {
                 return Some(result.unwrap_or_else(|_| Err("media opening worker failed".into())));
             }
         }
-        let source = self.pending.take()?;
+        let Request { source, audio } = self.pending.take()?;
         let running = Arc::new(AtomicBool::new(true));
         let interrupt = Arc::clone(&running);
         let device = self.device;
         let perf = self.perf;
         match thread::Builder::new()
             .name("open media".into())
-            .spawn(move || device.open(source, perf, interrupt))
+            .spawn(move || device.open(source, audio, perf, interrupt))
         {
             Ok(thread) => {
                 self.job = Some(Job { running, thread });

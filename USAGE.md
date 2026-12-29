@@ -32,17 +32,30 @@ The macOS app’s executable is
 `/Applications/Undefined Player.app/Contents/MacOS/undefined-player`; installing
 the app does not add `undefined-player` to `PATH`.
 
-YouTube requires `yt-dlp` on `PATH`. Reopen the original link if its stream URL
-expires. HLS playback prefers the highest available decodable resolution, frame
-rate, then bitrate; quality stays fixed during playback. HTTP servers need
-byte-range support for reliable seeking. If a source rejects a seek, the player
-shows **SEEK UNAVAILABLE** and keeps the current playback position.
-
 You can pause, change the volume or open another video while a seek is in
 progress. Repeated jumps count from your last requested position. If you also
 switch audio tracks, the player applies your latest choice at that position.
 
 Add `--debug` for decoder/platform diagnostics or `--perf` for playback statistics.
+
+## Streaming
+
+YouTube requires `yt-dlp` on `PATH`. HLS playback prefers the highest available
+decodable resolution, then frame rate and bitrate. Quality stays fixed during
+playback. HTTP servers need byte-range support for reliable seeking. If a
+source rejects a seek, the player shows **SEEK UNAVAILABLE** and keeps your place.
+
+When the stream runs out of buffered media, the timeline waits for data.
+**BUFFERING** appears for longer waits. You can still pause or open another
+video. If the connection fails during playback, press **Enter** to retry
+and keep the current pause state. **Space** or the desktop **Play** button
+retries and resumes playback. You can pause while reconnecting or cancel
+the retry with **Esc** or the desktop **Stop** button.
+
+A retry reopens the original link and requests a fresh stream URL for YouTube.
+The player keeps external subtitles and tries to restore matching tracks and
+your position on seekable videos. Live streams and videos without a known
+duration reopen at the position provided by the server.
 
 ## Keyboard shortcuts
 

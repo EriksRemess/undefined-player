@@ -416,6 +416,20 @@ fn playback_child() {
                     "lavfi",
                     "-i",
                     "testsrc2=s=80x48:r=12:d=1",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=duration=1",
+                    "-map",
+                    "0:v",
+                    "-map",
+                    "1:a",
+                    "-map",
+                    "1:a",
+                    "-metadata:s:a:0",
+                    "language=eng",
+                    "-c:a",
+                    "aac",
                     "-c:v",
                     "mpeg4",
                 ],
@@ -464,9 +478,14 @@ fn playback_child() {
             loader.cancel();
             assert!(!loader.busy());
             loader.request(source);
-            loader.request(second.clone());
+            loader.request_with_audio(
+                second.clone(),
+                Some((0, first.media.audio_tracks[0].label.clone())),
+            );
             let replacement = finish(&mut loader).unwrap();
             assert_eq!(replacement.source, second);
+            assert_eq!(replacement.media.selected_audio_track, 1);
+            assert!(unsafe { replacement.media.audio.as_ref().unwrap().queued_bytes() } > 0);
             assert_eq!(replacement.media.video_queue[0].dimensions(), (80, 48));
         }
         "damaged-video"
@@ -765,8 +784,10 @@ fn playback_child() {
                 let mut busy = worker.lock().unwrap();
                 unsafe { busy.sync_audio(0.0, false) }.unwrap();
                 assert!(busy.audio.as_ref().unwrap().resumed());
+                assert!(worker.audio_control.playing().unwrap());
                 worker.pause(0.0).unwrap();
                 assert!(!busy.audio.as_ref().unwrap().resumed());
+                assert!(!worker.audio_control.playing().unwrap());
                 unsafe { busy.sync_audio(0.0, false) }.unwrap();
                 assert!(busy.audio.as_ref().unwrap().resumed());
                 worker.request_seek(1e30, Some(1)).unwrap();

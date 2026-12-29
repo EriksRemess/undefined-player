@@ -1284,13 +1284,22 @@ impl Media {
     // necessary, including for non-seekable sources.
     /// # Safety
     /// Preserve the native resource invariants documented on [`Media`].
-    pub(crate) unsafe fn prefer_initial_audio_language(&mut self, language: &str) {
-        if let Some(index) = crate::language::preferred_track(
-            self.audio_tracks
-                .iter()
-                .map(|track| track.label.language.as_deref()),
-            language,
-        ) {
+    pub(crate) unsafe fn prefer_initial_audio(
+        &mut self,
+        language: &str,
+        previous: Option<&(usize, TrackLabel)>,
+    ) {
+        let matched = previous.and_then(|(index, label)| {
+            label.matching_index(*index, self.audio_tracks.iter().map(|track| &track.label))
+        });
+        if let Some(index) = matched.or_else(|| {
+            crate::language::preferred_track(
+                self.audio_tracks
+                    .iter()
+                    .map(|track| track.label.language.as_deref()),
+                language,
+            )
+        }) {
             self.selected_audio_track = index;
             unsafe { self.sync_audio_selection() };
         }

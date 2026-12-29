@@ -73,6 +73,12 @@ impl AudioControl {
         Ok(())
     }
 
+    pub(crate) fn playing(&self) -> Result<bool> {
+        Ok(self.lock()?.streams.iter().any(|&stream| unsafe {
+            ffi::up_audio_stream_paused(stream) == 0 && ffi::up_audio_stream_queued(stream) > 0
+        }))
+    }
+
     pub(crate) fn set_volume(&self, volume: Volume) -> Result<()> {
         let mut state = self.lock()?;
         if state.volume == volume {

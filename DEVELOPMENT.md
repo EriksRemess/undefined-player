@@ -248,6 +248,15 @@ The event loop can pause SDL audio without waiting for the demuxer. A rejected
 seek retains the previous clock, audio queue and subtitles. AVFoundation
 controls stay on the main thread.
 
+During network playback, a busy decoder stalls the wall clock only when
+the current frame has expired, the video queue is empty and SDL has no audio
+playing. The buffering notice waits 300 ms to avoid flashing during short
+reads. A worker error keeps the window open for a user-initiated retry.
+`stream.rs` retains the original link. The loader matches the selected audio
+track before buffering so a reordered live playlist needs no extra seek.
+A successful retry transfers external subtitles and restores matching
+embedded tracks. Opening another source supersedes the retry.
+
 The decode worker yields after an 8 ms work budget. Linux Vulkan decoding allows
 24 frames across decoder and handoff queues to retain decode-ahead at 4K/8K.
 Software decoding and VideoToolbox use a 256 MiB estimate, bounded to 4–24 frames.

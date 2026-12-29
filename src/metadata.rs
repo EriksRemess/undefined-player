@@ -120,7 +120,7 @@ pub(crate) fn hdr_status(kind: ffi::UpHdrKind, assumed: bool) -> &'static str {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct TrackLabel {
     pub(crate) codec: String,
     pub(crate) language: Option<String>,
@@ -128,6 +128,18 @@ pub(crate) struct TrackLabel {
 }
 
 impl TrackLabel {
+    // A refreshed playlist can reorder tracks. Keep the same slot for duplicates.
+    pub(crate) fn matching_index<'a>(
+        &self,
+        previous: usize,
+        labels: impl Iterator<Item = &'a Self>,
+    ) -> Option<usize> {
+        labels
+            .enumerate()
+            .filter_map(|(index, label)| (label == self).then_some(index))
+            .min_by_key(|&index| index != previous)
+    }
+
     /// # Safety
     /// `format` must be a live format context, with no concurrent mutation or close.
     pub(crate) unsafe fn inspect(format: *const ffi::UpAvFormat, stream_index: u32) -> Self {

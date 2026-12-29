@@ -92,6 +92,7 @@ pub(crate) struct Opening {
     dialog: Option<(mpsc::Receiver<Choice>, bool)>,
     subtitles: Vec<PathBuf>,
     pub(crate) notice: Option<&'static CStr>,
+    pub(crate) retrying: bool,
     initial: bool,
 }
 
@@ -162,8 +163,28 @@ impl Opening {
             self.subtitles.clear();
         }
         self.initial = false;
+        self.retrying = false;
         self.notice = None;
         self.loader.request(source);
+    }
+
+    pub(crate) fn retry(&mut self, url: &str, tracks: &crate::palette::Tracks) {
+        if !self.busy() && !self.choosing() {
+            let index = tracks.audio_index;
+            let audio = tracks.audio.get(index).map(|label| (index, label.clone()));
+            self.notice = None;
+            self.loader
+                .request_with_audio(MediaSource::Http(url.to_owned()), audio);
+            self.retrying = true;
+        }
+    }
+
+    pub(crate) fn cancel(&mut self) {
+        self.loader.cancel();
+        self.retrying = false;
+        self.subtitles.clear();
+        self.initial = false;
+        self.notice = Some(c"OPEN CANCELLED");
     }
 
     // Files dropped together can arrive in either order. Keep captions with
@@ -242,10 +263,7 @@ impl Opening {
                 if let Some(action) = OpenAction::from_key(event.key, event.modifiers) {
                     self.activate(window, action);
                 } else if event.key == ffi::UpKey_UP_KEY_ESCAPE && self.busy() {
-                    self.loader.cancel();
-                    self.subtitles.clear();
-                    self.initial = false;
-                    self.notice = Some(c"OPEN CANCELLED");
+                    self.cancel();
                 } else {
                     return false;
                 }
@@ -287,6 +305,7 @@ impl Opening {
             }
             Some(Err(error)) if self.initial => Err(error),
             Some(Err(error)) => {
+                self.retrying = false;
                 self.subtitles.clear();
                 eprintln!("warning: {error}");
                 self.notice = Some(if error == crate::youtube::MISSING_RESOLVER {
@@ -304,6 +323,7 @@ impl Opening {
 pub(crate) struct App<'window> {
     // Drop and join the opener before destroying the renderer's device.
     pub(crate) opening: Opening,
+    pub(crate) recovery: Option<crate::stream::Recovery>,
     pub(crate) renderer: Renderer<'window>,
     pub(crate) window: &'window Window,
     pub(crate) shape: Option<WindowShape<'window>>,
@@ -331,6 +351,7 @@ pub(crate) unsafe fn run(source: Option<MediaSource>, perf: bool) -> Result<()> 
     }
     let mut app = App {
         window: &window,
+        recovery: None,
         shape,
         renderer,
         opening: Opening {
@@ -339,6 +360,7 @@ pub(crate) unsafe fn run(source: Option<MediaSource>, perf: bool) -> Result<()> 
             dialog: None,
             subtitles: Vec::new(),
             notice: None,
+            retrying: false,
             initial,
         },
         fullscreen: false,
@@ -478,6 +500,7 @@ mod tests {
             dialog: Some((receiver, false)),
             subtitles: Vec::new(),
             initial: false,
+            retrying: false,
             notice: None,
         };
         sender
@@ -487,6 +510,58 @@ mod tests {
         opening.loader.cancel();
         assert!(opening.poll().unwrap().is_none());
         assert!(!opening.busy());
+    }
+
+    #[test]
+    fn desktop_controls_update_a_retry_without_interrupting_a_replacement() {
+        use crate::mpris::MprisCommand;
+        let mut opening = Opening {
+            loader: unsafe { Loader::new(None, false) },
+            dropping: None,
+            dialog: None,
+            subtitles: Vec::new(),
+            initial: false,
+            retrying: false,
+            notice: None,
+        };
+        let mut stream =
+            crate::stream::Stream::new(&MediaSource::Http("https://example.test/stream".into()));
+        stream.failed = true;
+        let tracks = Default::default();
+        let mut paused = true;
+        stream.control(&mut opening, &tracks, &mut paused, &MprisCommand::Play);
+        assert!(opening.retrying && !paused);
+        stream.control(&mut opening, &tracks, &mut paused, &MprisCommand::Pause);
+        assert!(opening.retrying && paused);
+        stream.control(&mut opening, &tracks, &mut paused, &MprisCommand::PlayPause);
+        assert!(opening.retrying && !paused);
+        stream.control(&mut opening, &tracks, &mut paused, &MprisCommand::Stop);
+        assert!(!opening.busy() && !opening.retrying);
+        opening.request(MediaSource::File("other.mkv".into()));
+        stream.control(&mut opening, &tracks, &mut paused, &MprisCommand::Stop);
+        assert!(opening.busy());
+    }
+
+    #[test]
+    fn a_replacement_video_does_not_inherit_pending_stream_recovery() {
+        let mut opening = Opening {
+            loader: unsafe { Loader::new(None, false) },
+            dropping: None,
+            dialog: None,
+            subtitles: Vec::new(),
+            initial: false,
+            retrying: false,
+            notice: None,
+        };
+        opening.retry("https://example.test/stream", &Default::default());
+        opening.request(MediaSource::File("caption.srt".into()));
+        assert!(opening.retrying);
+        opening.request(MediaSource::File("film.mkv".into()));
+        assert!(!opening.retrying);
+        opening.retry("https://example.test/stream", &Default::default());
+        assert!(!opening.retrying);
+        opening.loader.cancel();
+        assert!(opening.take_subtitles().is_empty());
     }
 
     #[test]
@@ -571,6 +646,7 @@ mod tests {
             dialog: None,
             subtitles: Vec::new(),
             initial: false,
+            retrying: false,
             notice: None,
         };
         for batch in [["one.mp4", "one.srt"], ["one.srt", "one.mp4"]] {
