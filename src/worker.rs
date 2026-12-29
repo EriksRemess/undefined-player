@@ -2,7 +2,7 @@ use crate::Result;
 use crate::decoder::VideoFrame;
 use crate::media::{Media, VIDEO_QUEUE_MAX};
 use crate::source::MediaSource;
-use crate::subtitles::SubtitleCue;
+use crate::subtitles::{SubtitleCue, SubtitleTrack};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError, mpsc};
@@ -194,16 +194,10 @@ impl DecodeWorker {
     pub(crate) fn clear_subtitles(
         &self,
         incoming: &mut VecDeque<SubtitleCue>,
-        queues: &mut [VecDeque<SubtitleCue>],
-        current: &mut [Option<SubtitleCue>],
+        tracks: &mut [SubtitleTrack],
     ) {
         incoming.clear();
-        for queue in queues {
-            queue.clear();
-        }
-        for subtitle in current {
-            *subtitle = None;
-        }
+        tracks.fill_with(SubtitleTrack::default);
     }
 
     pub(crate) fn take_fill_time(&self) -> Duration {

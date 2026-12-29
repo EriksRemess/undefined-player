@@ -1,5 +1,5 @@
 use crate::decoder::VideoFrame;
-use crate::subtitles::{SubtitleContent, SubtitleCue};
+use crate::subtitles::{DisplayedSubtitle, SubtitleContent};
 use crate::window::{Window, WindowDimensions, WindowShape};
 use crate::{Result, ffi, overlay};
 use std::ffi::{CStr, CString, c_void};
@@ -45,7 +45,7 @@ pub(crate) struct RendererOverlays<'a> {
     pub(crate) position: Option<TextOverlay<'a>>,
     pub(crate) scrubber: Option<overlay::Scrubber>,
     pub(crate) chapter_markers: &'a [f32],
-    pub(crate) subtitle: Option<&'a SubtitleCue>,
+    pub(crate) subtitle: Option<DisplayedSubtitle<'a>>,
     pub(crate) palette: &'a CStr,
 }
 
@@ -291,15 +291,18 @@ impl<'window> Renderer<'window> {
             height,
         )?;
         let overlay = prepared.descriptor();
-        let rendered_subtitle = overlays.subtitle.and_then(|cue| match &cue.content {
-            SubtitleContent::Text(text) => {
-                Some(CString::new(text.as_str()).expect("decoded subtitle text has no NUL bytes"))
-            }
-            _ => None,
-        });
+        let rendered_subtitle = overlays
+            .subtitle
+            .as_ref()
+            .and_then(|cue| match cue.content {
+                SubtitleContent::Text(text) => Some(
+                    CString::new(text.as_str()).expect("decoded subtitle text has no NUL bytes"),
+                ),
+                _ => None,
+            });
         let (subtitle_text, subtitle_pixels, subtitle_width, subtitle_height, subtitle_serial) =
             match overlays.subtitle {
-                Some(cue) => match &cue.content {
+                Some(cue) => match cue.content {
                     SubtitleContent::Text(_) => (
                         rendered_subtitle
                             .as_ref()

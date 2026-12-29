@@ -5,7 +5,7 @@ use crate::decoder::{
 };
 use crate::metadata::TrackLabel;
 use crate::source::MediaInput;
-use crate::subtitles::{SubtitleContent, SubtitleCue, subtitle_dialogue_text};
+use crate::subtitles::{DialogueFormat, SubtitleContent, SubtitleCue, subtitle_dialogue_text};
 use crate::{Result, ffi};
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_void};
@@ -25,6 +25,13 @@ struct VideoRecovery {
     error: String,
     waiting_for_keyframe: bool,
     packets_left: usize,
+}
+
+enum VideoOutput {
+    Idle,
+    Receiving,
+    // The picture following a seek's preroll didn't fit in the last slot.
+    Next(VideoFrame),
 }
 
 struct VideoPacket(*mut ffi::UpAvPacket);
@@ -52,14 +59,14 @@ pub(crate) struct MediaTrack {
 }
 
 #[derive(Debug)]
-pub(crate) enum AudioTrackError {
-    // The source rejected the seek; the previous track remains selected.
+pub(crate) enum SeekError {
+    // The source rejected the seek. Keep the existing playback queues.
     Unavailable(String),
     // Seeking succeeded, but resetting playback failed. State cannot be reused.
     Playback(String),
 }
 
-impl std::fmt::Display for AudioTrackError {
+impl std::fmt::Display for SeekError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unavailable(message) | Self::Playback(message) => f.write_str(message),
@@ -67,7 +74,7 @@ impl std::fmt::Display for AudioTrackError {
     }
 }
 
-impl std::error::Error for AudioTrackError {}
+impl std::error::Error for SeekError {}
 
 /// Owns one demux/decode session.
 ///
@@ -96,13 +103,13 @@ pub(crate) struct Media {
     video_packets: VecDeque<VideoPacket>,
     video_packet_bytes: usize,
     input_eof: bool,
+    video_output: VideoOutput,
+    draining: bool,
     video_catching_up: bool,
     video_recovery: Option<VideoRecovery>,
     pub(crate) subtitle_queue: VecDeque<SubtitleCue>,
-    pub(crate) subtitle_serial: u64,
     pub(crate) log_subtitles: bool,
     pub(crate) eof: bool,
-    pub(crate) drained: bool,
     pub(crate) first_video_pts: Option<f64>,
     pub(crate) next_video_pts: f64,
     pub(crate) video_seek_target: Option<f64>,
@@ -222,7 +229,7 @@ impl Media {
                 source,
                 hardware_device,
                 log_subtitles,
-                Arc::clone(&interrupt),
+                &interrupt,
                 audio_control.clone(),
                 true,
                 &mut selected_hls,
@@ -235,7 +242,7 @@ impl Media {
                     source,
                     hardware_device,
                     log_subtitles,
-                    interrupt,
+                    &interrupt,
                     audio_control,
                     false,
                     &mut selected_hls,
@@ -249,7 +256,8 @@ impl Media {
         source: &S,
         hardware_device: Option<*mut c_void>,
         log_subtitles: bool,
-        interrupt: Arc<AtomicBool>,
+        // The callback data must outlive format close even if discovery fails.
+        interrupt: &Arc<AtomicBool>,
         audio_control: AudioControl,
         select_hls: bool,
         selected_hls: &mut i32,
@@ -263,7 +271,7 @@ impl Media {
                 &mut format,
                 input.as_ptr(),
                 i32::from(source.is_network_input()),
-                Arc::as_ptr(&interrupt).cast_mut().cast(),
+                Arc::as_ptr(interrupt).cast_mut().cast(),
                 Some(interrupt_when_stopped),
                 i32::from(select_hls),
                 selected_hls,
@@ -456,7 +464,7 @@ impl Media {
                 #[cfg(target_os = "macos")]
                 native: None,
                 format,
-                interrupt,
+                interrupt: Arc::clone(interrupt),
                 audio_control,
                 packet,
                 video,
@@ -469,13 +477,13 @@ impl Media {
                 video_packets: VecDeque::new(),
                 video_packet_bytes: 0,
                 input_eof: false,
+                video_output: VideoOutput::Idle,
+                draining: false,
                 video_catching_up: false,
                 video_recovery: None,
                 subtitle_queue: VecDeque::new(),
-                subtitle_serial: 0,
                 log_subtitles,
                 eof: false,
-                drained: false,
                 first_video_pts: None,
                 next_video_pts: 0.0,
                 video_seek_target: None,
@@ -501,11 +509,18 @@ impl Media {
 
     /// # Safety
     /// Preserve the native resource invariants documented on [`Media`].
-    pub(crate) unsafe fn receive_video(&mut self) -> Result<()> {
-        loop {
+    unsafe fn receive_video(&mut self, capacity: usize) -> Result<()> {
+        debug_assert!(self.video_queue.len() < capacity);
+        if let VideoOutput::Next(frame) =
+            std::mem::replace(&mut self.video_output, VideoOutput::Receiving)
+        {
+            self.queue_video_frame(frame);
+        }
+        while self.video_queue.len() < capacity {
             let mut frame = ptr::null_mut();
             let ret = unsafe { ffi::up_av_decoder_receive_frame(self.video.as_ptr(), &mut frame) };
             if ret < 0 {
+                self.video_output = VideoOutput::Idle;
                 if ffmpeg_error_is_again(ret) || ffmpeg_error_is_eof(ret) {
                     break;
                 }
@@ -544,12 +559,16 @@ impl Media {
                     self.seek_preroll = Some(frame);
                     continue;
                 }
+                self.video_seek_target = None;
                 if let Some(previous) = self.seek_preroll.take()
                     && pts > target.next_up()
                 {
                     self.queue_video_frame(previous);
+                    if self.video_queue.len() == capacity {
+                        self.video_output = VideoOutput::Next(frame);
+                        break;
+                    }
                 }
-                self.video_seek_target = None;
             }
             self.queue_video_frame(frame);
         }
@@ -600,6 +619,14 @@ impl Media {
         let time_base = decoder.time_base;
         let mut ret = 0;
         let subtitle = unsafe { ffi::up_av_decode_subtitle(context, self.packet, &mut ret) };
+        // All subtitle tracks are decoded, including hidden ones. A damaged
+        // cue should not interrupt the video or prevent decoding the next cue.
+        if ret < 0 && unsafe { ffi::up_av_error_is_invalid_data(ret) } != 0 {
+            if self.log_subtitles {
+                eprintln!("warning: skipped invalid subtitle on track {}", track + 1);
+            }
+            return Ok(());
+        }
         if ret < 0 {
             return Err(format!(
                 "subtitle decoder rejected a packet: {}",
@@ -660,6 +687,10 @@ impl Media {
             let mut bitmap = None;
             let mut has_bitmap = false;
             let mut text = Vec::new();
+            let native_ass = matches!(
+                self.subtitle_tracks[track].label.codec.as_str(),
+                "ASS" | "SSA"
+            );
 
             for index in 0..subtitle_info.rect_count {
                 let mut rect: ffi::UpSubtitleRectView = unsafe { std::mem::zeroed() };
@@ -710,14 +741,21 @@ impl Media {
                         has_bitmap = true;
                     }
                     ffi::UpSubtitleRectType_UP_SUBTITLE_RECT_TEXT
-                    | ffi::UpSubtitleRectType_UP_SUBTITLE_RECT_ASS => {
-                        let ass = rect.type_ == ffi::UpSubtitleRectType_UP_SUBTITLE_RECT_ASS;
-                        if !rect.text.is_null() {
-                            let value = unsafe { CStr::from_ptr(rect.text) }.to_string_lossy();
-                            let value = subtitle_dialogue_text(&value, ass);
-                            if !value.is_empty() {
-                                text.push(value);
-                            }
+                    | ffi::UpSubtitleRectType_UP_SUBTITLE_RECT_ASS
+                        if !rect.text.is_null() =>
+                    {
+                        let format = if rect.type_ == ffi::UpSubtitleRectType_UP_SUBTITLE_RECT_TEXT
+                        {
+                            DialogueFormat::Plain
+                        } else if native_ass {
+                            DialogueFormat::Ass
+                        } else {
+                            DialogueFormat::Converted
+                        };
+                        let value = unsafe { CStr::from_ptr(rect.text) }.to_string_lossy();
+                        let value = subtitle_dialogue_text(&value, format);
+                        if !value.is_empty() {
+                            text.push(value);
                         }
                     }
                     _ => {}
@@ -732,15 +770,16 @@ impl Media {
                 }
             } else if !text.is_empty() {
                 SubtitleContent::Text(text.join("\n"))
+            } else if native_ass {
+                // A drawing or comment may overlap an active dialogue event.
+                return Ok(());
             } else {
                 SubtitleContent::Clear
             };
-            self.subtitle_serial = self.subtitle_serial.wrapping_add(1).max(1);
             SubtitleCue {
                 track,
                 start,
                 end,
-                serial: self.subtitle_serial,
                 content,
             }
         };
@@ -773,7 +812,7 @@ impl Media {
 
     /// # Safety
     /// Preserve the native resource invariants documented on [`Media`].
-    pub(crate) unsafe fn decode_packet(&mut self) -> Result<()> {
+    pub(crate) unsafe fn decode_packet(&mut self, capacity: usize) -> Result<()> {
         let stream_index = unsafe { ffi::up_av_packet_stream_index(self.packet) };
         if stream_index == self.video.stream_index {
             if !unsafe { self.video_packet_ready(self.packet)? } {
@@ -783,7 +822,7 @@ impl Media {
             if ret < 0 {
                 return unsafe { self.recover_video(ret, "video decoder rejected a packet") };
             }
-            unsafe { self.receive_video()? };
+            unsafe { self.receive_video(capacity)? };
         } else if self
             .audio_tracks
             .get(self.selected_audio_track)
@@ -855,7 +894,7 @@ impl Media {
         Ok(true)
     }
 
-    unsafe fn decode_buffered_video(&mut self) -> Result<()> {
+    unsafe fn decode_buffered_video(&mut self, capacity: usize) -> Result<()> {
         let packet = self
             .video_packets
             .pop_front()
@@ -889,24 +928,31 @@ impl Media {
         if ret < 0 {
             return unsafe { self.recover_video(ret, "video decoder rejected a buffered packet") };
         }
-        unsafe { self.receive_video() }
+        unsafe { self.receive_video(capacity) }
     }
 
     /// # Safety
     /// Preserve the native resource invariants documented on [`Media`].
-    pub(crate) unsafe fn drain(&mut self) -> Result<()> {
-        if self.drained {
+    pub(crate) unsafe fn drain(&mut self, capacity: usize) -> Result<()> {
+        if self.eof {
             return Ok(());
         }
-        self.drained = true;
-        let video_ret = unsafe { ffi::up_av_decoder_send_packet(self.video.as_ptr(), ptr::null()) };
-        if video_ret < 0 && !ffmpeg_error_is_eof(video_ret) {
-            return Err(format!(
-                "could not drain video decoder: {}",
-                ffmpeg_error(video_ret)
-            ));
+        if !self.draining {
+            let video_ret =
+                unsafe { ffi::up_av_decoder_send_packet(self.video.as_ptr(), ptr::null()) };
+            if video_ret < 0 && !ffmpeg_error_is_eof(video_ret) {
+                return Err(format!(
+                    "could not drain video decoder: {}",
+                    ffmpeg_error(video_ret)
+                ));
+            }
+            self.draining = true;
         }
-        unsafe { self.receive_video()? };
+        unsafe { self.receive_video(capacity)? };
+        if !matches!(self.video_output, VideoOutput::Idle) {
+            return Ok(());
+        }
+        self.eof = true;
         if let Some(recovery) = &self.video_recovery {
             return Err(format!(
                 "video decoder could not recover before end of stream: {}",
@@ -978,14 +1024,14 @@ impl Media {
             unsafe { audio.pump()? };
         }
         if self.eof {
-            return unsafe { self.drain() };
+            return Ok(());
         }
 
         for _ in 0..96 {
-            let audio_needs_data = self
-                .audio
-                .as_ref()
-                .is_some_and(|audio| unsafe { audio.queued_bytes() } < AUDIO_QUEUE_TARGET_BYTES);
+            let audio_needs_data = self.audio.as_ref().is_some_and(|audio| {
+                audio.pending.is_empty()
+                    && unsafe { audio.queued_bytes() } < AUDIO_QUEUE_TARGET_BYTES
+            });
             let video_full = self.video_queue.len() >= capacity;
             let packets_full = self.video_packets.len() >= VIDEO_PACKET_MAX
                 || self.video_packet_bytes >= VIDEO_PACKET_MAX_BYTES;
@@ -995,11 +1041,16 @@ impl Media {
             if video_full && !read_audio {
                 break;
             }
-            if !read_audio && !self.video_packets.is_empty() {
-                unsafe { self.decode_buffered_video()? };
+            if self.draining {
+                unsafe { self.drain(capacity)? };
+                break;
+            }
+            if !read_audio && !matches!(self.video_output, VideoOutput::Idle) {
+                unsafe { self.receive_video(capacity)? };
+            } else if !read_audio && !self.video_packets.is_empty() {
+                unsafe { self.decode_buffered_video(capacity)? };
             } else if self.input_eof {
-                self.eof = true;
-                unsafe { self.drain()? };
+                unsafe { self.drain(capacity)? };
                 break;
             } else {
                 if unsafe { self.audio_full() }
@@ -1036,7 +1087,7 @@ impl Media {
                         Ok(())
                     }
                 } else {
-                    unsafe { self.decode_packet() }
+                    unsafe { self.decode_packet(capacity) }
                 };
                 unsafe { ffi::up_av_packet_unref(self.packet) };
                 decode?;
@@ -1048,6 +1099,7 @@ impl Media {
         // Paused audio can prevent reading the next picture of a low-rate
         // stream. Present the last decoded candidate until demuxing can resume.
         if self.seek_preroll.is_some()
+            && self.video_queue.len() < capacity
             && self.video_packets.is_empty()
             && unsafe { self.audio_full() }
             && let Some(frame) = self.seek_preroll.take()
@@ -1057,10 +1109,20 @@ impl Media {
         Ok(())
     }
 
+    // Full audio blocks the next demux read, but not decoding buffered pictures.
+    fn can_decode_without_reading(&self) -> bool {
+        !self.video_packets.is_empty()
+            || !matches!(self.video_output, VideoOutput::Idle)
+            || (self.input_eof && !self.eof)
+    }
+
     /// # Safety
     /// Preserve the native resource invariants documented on [`Media`].
     pub(crate) unsafe fn fill_initial_queues(&mut self) -> Result<()> {
-        while self.video_queue.is_empty() && !self.eof && !unsafe { self.audio_full() } {
+        while self.video_queue.is_empty()
+            && !self.eof
+            && (self.can_decode_without_reading() || !unsafe { self.audio_full() })
+        {
             unsafe { self.fill_queues()? };
         }
         Ok(())
@@ -1108,12 +1170,17 @@ impl Media {
 
     /// # Safety
     /// Preserve the native resource invariants documented on [`Media`].
-    pub(crate) unsafe fn seek(&mut self, requested_target: f64) -> Result<f64> {
+    pub(crate) unsafe fn seek(
+        &mut self,
+        requested_target: f64,
+    ) -> std::result::Result<f64, SeekError> {
         #[cfg(target_os = "macos")]
         if let Some(native) = self.native {
             let frame = unsafe { ffi::up_av_decoder_placeholder(self.video.as_ptr()) };
             if frame.is_null() {
-                return Err("could not allocate native playback geometry".into());
+                return Err(SeekError::Playback(
+                    "could not allocate native playback geometry".into(),
+                ));
             }
             self.video_queue.clear();
             self.video_queue.push_back(unsafe {
@@ -1123,8 +1190,8 @@ impl Media {
             unsafe { ffi::up_native_playback_seek(native.as_ptr(), requested_target) };
             return Ok(requested_target);
         }
-        unsafe { self.seek_input(requested_target)? };
-        unsafe { self.reset_after_seek(requested_target) }
+        unsafe { self.seek_input(requested_target) }.map_err(SeekError::Unavailable)?;
+        unsafe { self.reset_after_seek(requested_target) }.map_err(SeekError::Playback)
     }
 
     unsafe fn seek_input(&mut self, requested_target: f64) -> Result<()> {
@@ -1162,12 +1229,13 @@ impl Media {
         self.video_packets.clear();
         self.video_packet_bytes = 0;
         self.input_eof = false;
+        self.video_output = VideoOutput::Idle;
+        self.draining = false;
         self.video_catching_up = false;
         self.video_recovery = None;
         self.interlace_detector = crate::deinterlace::Detector::default();
         self.subtitle_queue.clear();
         self.eof = false;
-        self.drained = false;
         let playback_target = requested_target;
         self.next_video_pts = playback_target;
         self.seek_preroll = None;
@@ -1207,19 +1275,20 @@ impl Media {
         &mut self,
         track: usize,
         playback_target: f64,
-    ) -> std::result::Result<f64, AudioTrackError> {
+    ) -> std::result::Result<f64, SeekError> {
         if track >= self.audio_tracks.len() {
-            return Err(AudioTrackError::Unavailable("invalid audio track".into()));
+            return Err(SeekError::Unavailable("invalid audio track".into()));
         }
         let previous = self.selected_audio_track;
         self.selected_audio_track = track;
-        if let Err(error) = unsafe { self.seek_input(playback_target) } {
-            self.selected_audio_track = previous;
-            unsafe { self.sync_audio_selection() };
-            return Err(AudioTrackError::Unavailable(error));
-        }
-        let target =
-            unsafe { self.reset_after_seek(playback_target) }.map_err(AudioTrackError::Playback)?;
+        let target = match unsafe { self.seek(playback_target) } {
+            Err(error @ SeekError::Unavailable(_)) => {
+                self.selected_audio_track = previous;
+                unsafe { self.sync_audio_selection() };
+                return Err(error);
+            }
+            result => result?,
+        };
         let label = &self.audio_tracks[track].label;
         eprintln!("audio: track {} selected ({})", track + 1, label.codec);
         Ok(target)
@@ -1249,6 +1318,11 @@ impl Media {
         if let Some(native) = self.native {
             return (unsafe { ffi::up_native_playback_status(native.as_ptr()) } > 0)
                 .then(|| unsafe { ffi::up_native_playback_time(native.as_ptr()) });
+        }
+        // Buffered pictures and frames sent since the last poll can precede
+        // the audio, even when the audio buffer is full.
+        if video_pts.is_none() && (outstanding_video > 0 || self.can_decode_without_reading()) {
+            return None;
         }
         let audio_clock = unsafe { self.audio_clock() };
         completed_seek_anchor(

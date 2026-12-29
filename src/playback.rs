@@ -1,6 +1,6 @@
 use crate::clock::WallClock;
 use crate::decoder::VideoFrame;
-use crate::media::{AudioTrackError, Media};
+use crate::media::{Media, SeekError};
 use crate::metadata::{VideoInfo, source_display_title, source_title};
 use crate::mpris::{Mpris, MprisCommand, PlaybackStatus, seconds_to_microseconds};
 use crate::palette::{Palette, PaletteCommand, PaletteSeek};
@@ -11,7 +11,7 @@ use crate::presentation::{
 };
 use crate::renderer::{Renderer, RendererOverlays, TextOverlay, VideoFrames};
 use crate::source::MediaSource;
-use crate::subtitles::SubtitleCue;
+use crate::subtitles::SubtitleTrack;
 use crate::window::{Action, IdleCursor, Window, WindowShape, action_for_key};
 use crate::worker::DecodeWorker;
 use crate::{Result, ffi};
@@ -87,7 +87,16 @@ pub(crate) fn queue_relative_seek(
     *pending = Some(seek_position(pending.unwrap_or(current) + offset, duration));
 }
 
-pub(crate) fn handle_playback_end(looping: bool, pending_position: &mut Option<f64>) -> bool {
+pub(crate) fn handle_playback_end(
+    looping: bool,
+    scrub_preview: Option<f64>,
+    pending_position: &mut Option<f64>,
+    resume: &mut crate::resume::Session,
+) -> bool {
+    if scrub_preview.is_some() {
+        return false;
+    }
+    resume.complete();
     if looping {
         *pending_position = Some(0.0);
         false
@@ -106,16 +115,24 @@ pub(crate) unsafe fn seek_to(
     position: f64,
     playback_start: f64,
     duration: Option<f64>,
-) -> Result<f64> {
+) -> Result<Option<f64>> {
     let position = seek_position(position, duration);
     let target = playback_start + position;
     // Timeline seeks can require decoding a long GOP. Leave that work to the
     // decode worker so the window continues dispatching compositor events.
-    let target = unsafe { media.seek(target)? };
+    let target = match unsafe { media.seek(target) } {
+        Ok(target) => target,
+        Err(SeekError::Unavailable(error)) => {
+            eprintln!("warning: {error}");
+            notice.show_text(c"SEEK UNAVAILABLE".to_owned());
+            return Ok(None);
+        }
+        Err(SeekError::Playback(error)) => return Err(error),
+    };
     clock.seek(target);
     let position = target - playback_start;
     notice.show(position, duration);
-    Ok(position)
+    Ok(Some(position))
 }
 
 // SDL remains alive across Finder requests while each playback session drops
@@ -278,12 +295,9 @@ pub(crate) unsafe fn run(source: MediaSource, perf_log: bool) -> Result<Option<M
     let mut previous_video = None;
     let mut video_queue = VecDeque::new();
     let mut subtitle_queue = VecDeque::new();
-    let mut subtitle_queues = (0..subtitle_track_count)
-        .map(|_| VecDeque::new())
-        .collect::<Vec<VecDeque<SubtitleCue>>>();
-    let mut current_subtitles = (0..subtitle_track_count)
-        .map(|_| None)
-        .collect::<Vec<Option<SubtitleCue>>>();
+    let mut subtitle_tracks = (0..subtitle_track_count)
+        .map(|_| SubtitleTrack::default())
+        .collect::<Vec<_>>();
     let mut running = true;
     let mut paused = resume_prompt.is_some();
     let mut muted = false;
@@ -301,7 +315,6 @@ pub(crate) unsafe fn run(source: MediaSource, perf_log: bool) -> Result<Option<M
     let mut cursor = IdleCursor::new();
     let mut chapter_heading = ChapterHeading::default();
     let mut position_notice = PositionNotice::new();
-    let mut scrubbing = false;
     let mut scrub_preview = None;
     let mut pending_position = None;
     let mut pending_seek_anchor = None;
@@ -345,10 +358,9 @@ pub(crate) unsafe fn run(source: MediaSource, perf_log: bool) -> Result<Option<M
                     cursor.activity();
                     top_bar.set_focused(false);
                     chapter_heading.hovered = None;
-                    if scrubbing {
-                        pending_position = scrub_preview.take();
+                    if let Some(target) = scrub_preview.take() {
+                        pending_position = Some(target);
                     }
-                    scrubbing = false;
                     unsafe { ffi::up_platform_capture_mouse(0) };
                     redraw = true;
                 }
@@ -364,9 +376,8 @@ pub(crate) unsafe fn run(source: MediaSource, perf_log: bool) -> Result<Option<M
                     top_bar.mouse_activity();
                     chapter_heading.hovered =
                         window.chapter_hover(event.x, event.y, &chapter_markers);
-                    if scrubbing
-                        && let Some(target) =
-                            window.scrubber_target(event.x, event.y, media_duration)
+                    if scrub_preview.is_some()
+                        && let Some(target) = window.drag_target(event.x, media_duration)
                     {
                         scrub_preview = Some(target);
                         position_notice.show(target, media_duration);
@@ -390,7 +401,6 @@ pub(crate) unsafe fn run(source: MediaSource, perf_log: bool) -> Result<Option<M
                         if let Some(target) =
                             window.scrubber_target(event.x, event.y, media_duration)
                         {
-                            scrubbing = true;
                             scrub_preview = Some(target);
                             position_notice.show(target, media_duration);
                             unsafe { ffi::up_platform_capture_mouse(1) };
@@ -403,17 +413,14 @@ pub(crate) unsafe fn run(source: MediaSource, perf_log: bool) -> Result<Option<M
                 }
                 ffi::UpEventType_UP_EVENT_MOUSE_BUTTON_UP => {
                     cursor.activity();
-                    if event.button == ffi::UP_MOUSE_BUTTON_LEFT as u8 && scrubbing {
-                        if let Some(target) =
-                            window.scrubber_target(event.x, event.y, media_duration)
-                        {
-                            pending_position = Some(target);
-                            position_notice.show(target, media_duration);
-                        } else {
-                            pending_position = scrub_preview;
-                        }
-                        scrubbing = false;
-                        scrub_preview = None;
+                    if event.button == ffi::UP_MOUSE_BUTTON_LEFT as u8
+                        && let Some(preview) = scrub_preview.take()
+                    {
+                        let target = window
+                            .drag_target(event.x, media_duration)
+                            .unwrap_or(preview);
+                        pending_position = Some(target);
+                        position_notice.show(target, media_duration);
                         unsafe { ffi::up_platform_capture_mouse(0) };
                         redraw = true;
                     }
@@ -694,7 +701,7 @@ pub(crate) unsafe fn run(source: MediaSource, perf_log: bool) -> Result<Option<M
                             let playback_target =
                                 match unsafe { media.select_audio_track(next, requested_target) } {
                                     Ok(target) => target,
-                                    Err(AudioTrackError::Unavailable(error)) => {
+                                    Err(SeekError::Unavailable(error)) => {
                                         eprintln!("warning: could not switch audio track: {error}");
                                         position_notice.show_text(
                                             if requested_audio_track.is_some() {
@@ -707,18 +714,14 @@ pub(crate) unsafe fn run(source: MediaSource, perf_log: bool) -> Result<Option<M
                                         redraw = true;
                                         continue;
                                     }
-                                    Err(AudioTrackError::Playback(error)) => return Err(error),
+                                    Err(SeekError::Playback(error)) => return Err(error),
                                 };
                             // Clear presentation queues only after a successful
                             // switch, while the decoder is still locked.
                             renderer.reset_autocrop();
                             previous_video = None;
                             decoder.clear_frames(&mut video_queue, &mut current_video);
-                            decoder.clear_subtitles(
-                                &mut subtitle_queue,
-                                &mut subtitle_queues,
-                                &mut current_subtitles,
-                            );
+                            decoder.clear_subtitles(&mut subtitle_queue, &mut subtitle_tracks);
                             clock.seek(playback_target);
                             pending_seek_anchor = Some(playback_target);
                             chapters.seeked(playback_target - playback_start);
@@ -856,16 +859,9 @@ pub(crate) unsafe fn run(source: MediaSource, perf_log: bool) -> Result<Option<M
         if !running {
             break;
         }
+        let mut seek_failed = false;
         if let Some(position) = pending_position.take() {
             let mut media = decoder.lock()?;
-            renderer.reset_autocrop();
-            previous_video = None;
-            decoder.clear_frames(&mut video_queue, &mut current_video);
-            decoder.clear_subtitles(
-                &mut subtitle_queue,
-                &mut subtitle_queues,
-                &mut current_subtitles,
-            );
             let position = unsafe {
                 seek_to(
                     &mut media,
@@ -876,21 +872,29 @@ pub(crate) unsafe fn run(source: MediaSource, perf_log: bool) -> Result<Option<M
                     media_duration,
                 )?
             };
-            if let Some(mpris) = &mpris {
-                mpris.seeked(seconds_to_microseconds(position));
+            if let Some(position) = position {
+                renderer.reset_autocrop();
+                previous_video = None;
+                decoder.clear_frames(&mut video_queue, &mut current_video);
+                decoder.clear_subtitles(&mut subtitle_queue, &mut subtitle_tracks);
+                if let Some(mpris) = &mpris {
+                    mpris.seeked(seconds_to_microseconds(position));
+                }
+                pending_seek_anchor = Some(playback_start + position);
+                chapters.seeked(position);
+                new_frame_pending = true;
+            } else {
+                seek_failed = true;
             }
-            pending_seek_anchor = Some(playback_start + position);
-            chapters.seeked(position);
             redraw = true;
-            new_frame_pending = true;
         }
         decoder.check_error()?;
         decoder.receive_frames(&mut video_queue);
         decoder.receive_subtitles(&mut subtitle_queue)?;
         while let Some(subtitle) = subtitle_queue.pop_front() {
             let track = subtitle.track;
-            if let Some(queue) = subtitle_queues.get_mut(track) {
-                queue.push_back(subtitle);
+            if let Some(queue) = subtitle_tracks.get_mut(track) {
+                queue.push(subtitle);
             }
         }
 
@@ -953,21 +957,8 @@ pub(crate) unsafe fn run(source: MediaSource, perf_log: bool) -> Result<Option<M
             );
         }
 
-        for (queue, current) in subtitle_queues.iter_mut().zip(current_subtitles.iter_mut()) {
-            while queue
-                .front()
-                .is_some_and(|subtitle| subtitle.start <= playback_time)
-            {
-                *current = queue.pop_front();
-                redraw = true;
-            }
-            if current
-                .as_ref()
-                .is_some_and(|subtitle| subtitle.end <= playback_time)
-            {
-                *current = None;
-                redraw = true;
-            }
+        for track in &mut subtitle_tracks {
+            redraw |= track.update(playback_time);
         }
 
         if paused {
@@ -1122,7 +1113,7 @@ pub(crate) unsafe fn run(source: MediaSource, perf_log: bool) -> Result<Option<M
                     scrubber,
                     chapter_markers: &chapter_markers,
                     subtitle: subtitles_visible
-                        .then(|| current_subtitles[selected_subtitle_track].as_ref())
+                        .then(|| subtitle_tracks[selected_subtitle_track].current())
                         .flatten(),
                     palette: if let Some(text) = prompt_text.as_deref() {
                         text
@@ -1222,8 +1213,12 @@ pub(crate) unsafe fn run(source: MediaSource, perf_log: bool) -> Result<Option<M
             false
         };
         if playback_finished && resume_prompt.is_none() {
-            resume_session.complete();
-            if handle_playback_end(looping, &mut pending_position) {
+            if handle_playback_end(
+                looping && !seek_failed,
+                scrub_preview,
+                &mut pending_position,
+                &mut resume_session,
+            ) {
                 break;
             }
             mpris_stopped = false;

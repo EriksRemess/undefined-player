@@ -33,6 +33,36 @@ fn config_path() -> Option<PathBuf> {
         .map(|p| p.join("undefined-player/config"))
 }
 
+// Lock a separate inode because rename replaces the data file. Resolve links
+// first so direct and linked writers use the same lock and target directory.
+pub(crate) fn prepare_file_update(path: &Path) -> Result<(PathBuf, fs::File)> {
+    let target = if path.is_symlink() {
+        let target = path.canonicalize().map_err(|e| e.to_string())?;
+        if !target.is_file() {
+            return Err(format!(
+                "{} does not point to a regular file",
+                path.display()
+            ));
+        }
+        target
+    } else {
+        path.to_owned()
+    };
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(target.parent().ok_or("file path has no parent")?)
+        .map_err(|e| e.to_string())?;
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(target.with_added_extension("lock"))
+        .map_err(|e| e.to_string())?;
+    Ok((target, lock))
+}
+
 fn read(path: &Path) -> Result<String> {
     match fs::read_to_string(path) {
         Ok(text) => Ok(text),
@@ -163,23 +193,11 @@ impl Config {
             .path
             .as_deref()
             .ok_or("no XDG config directory is available")?;
-        let directory = path.parent().ok_or("config path has no parent")?;
         let result = (|| -> Result<()> {
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(directory)
-                .map_err(|e| e.to_string())?;
-            let lock = fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .mode(0o600)
-                .open(directory.join("config.lock"))
-                .map_err(|e| e.to_string())?;
+            let (target, lock) = prepare_file_update(path)?;
             lock.try_lock()
                 .map_err(|e| format!("could not lock config: {e}"))?;
-            let old = read(path)?;
+            let old = read(&target)?;
             // Never replace a malformed user file or apply only part of it.
             parse(&old)?;
             let mut found = false;
@@ -201,7 +219,7 @@ impl Config {
                 text.push_str(comment);
                 text.push_str(&format!("{name} = {value}\n"));
             }
-            let temporary = directory.join(format!(
+            let temporary = target.with_file_name(format!(
                 ".config-{}-{}.tmp",
                 std::process::id(),
                 TEMP_ID.fetch_add(1, Ordering::Relaxed)
@@ -218,7 +236,7 @@ impl Config {
             let write_result = (|| -> io::Result<()> {
                 file.write_all(text.as_bytes())?;
                 file.sync_all()?;
-                fs::rename(&*temporary, path)?;
+                fs::rename(&*temporary, target)?;
                 DropGuard::dismiss(temporary);
                 Ok(())
             })();
@@ -226,5 +244,89 @@ impl Config {
         })();
         result.map_err(|e| format!("could not save {}: {e}", path.display()))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn fixture() -> (DropGuard<PathBuf, impl FnOnce(PathBuf)>, Config) {
+        let directory = env::temp_dir().join(format!(
+            "undefined-player-config-test-{}-{}",
+            std::process::id(),
+            TEMP_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&directory).unwrap();
+        let config = Config {
+            path: Some(directory.join("config")),
+            corner_radius: 0,
+            preferred_audio_language: "auto".into(),
+        };
+        (
+            DropGuard::new(directory, |path| fs::remove_dir_all(path).unwrap()),
+            config,
+        )
+    }
+
+    #[test]
+    fn saving_preferences_preserves_linked_configs_and_comments() {
+        let (directory, mut config) = fixture();
+        let link = directory.join("config");
+        fs::create_dir(directory.join("settings")).unwrap();
+        let target = directory.join("settings/preferences");
+        fs::write(&target, "# settings\ncorner_radius = 0 # square\n").unwrap();
+        symlink("settings/preferences", &link).unwrap();
+        config.set_corner_radius(15).unwrap();
+        config.set_preferred_audio_language("ger").unwrap();
+        assert!(link.is_symlink());
+        let text = fs::read_to_string(&target).unwrap();
+        assert!(text.contains("# settings") && text.contains("# square"));
+        let settings = parse(&text).unwrap();
+        assert_eq!(settings.corner_radius, 15);
+        assert_eq!(settings.preferred_audio_language, "de");
+    }
+
+    #[test]
+    fn linked_preferences_respect_a_writer_at_the_target_path() {
+        let (directory, mut config) = fixture();
+        let real = directory.join("settings");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("config"), "corner_radius = 3\n").unwrap();
+        symlink("settings/config", directory.join("config")).unwrap();
+        let writer = fs::File::create(real.join("config.lock")).unwrap();
+        writer.lock().unwrap();
+        assert!(config.set_corner_radius(15).is_err());
+        assert_eq!(
+            fs::read_to_string(real.join("config")).unwrap(),
+            "corner_radius = 3\n"
+        );
+        drop(writer);
+        config.set_corner_radius(15).unwrap();
+        assert_eq!(
+            fs::read_to_string(real.join("config")).unwrap(),
+            "corner_radius = 15\n"
+        );
+    }
+
+    #[test]
+    fn failed_updates_leave_preferences_and_files_intact() {
+        let (directory, mut config) = fixture();
+        let link = directory.join("config");
+        let target = directory.join("preferences");
+        symlink("preferences", &link).unwrap();
+        assert!(config.set_corner_radius(12).is_err());
+        assert!(link.is_symlink());
+        for invalid in [
+            "corner_radius=2\ncorner_radius=1\n",
+            "other=1\n",
+            "corner_radius=33",
+        ] {
+            fs::write(&target, invalid).unwrap();
+            assert!(config.set_corner_radius(12).is_err());
+            assert_eq!(fs::read_to_string(&target).unwrap(), invalid);
+        }
+        assert_eq!(config.corner_radius, 0);
     }
 }

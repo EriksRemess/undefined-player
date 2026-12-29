@@ -23,7 +23,8 @@ the app does not add `undefined-player` to `PATH`.
 YouTube requires `yt-dlp` on `PATH`. Reopen the original link if its stream URL
 expires. HLS playback prefers the highest available decodable resolution, frame
 rate, then bitrate; quality stays fixed during playback. HTTP servers need
-byte-range support for reliable seeking.
+byte-range support for reliable seeking. If a source rejects a seek, the player
+shows **SEEK UNAVAILABLE** and keeps the current playback position.
 
 Add `--debug` for decoder/platform diagnostics or `--perf` for playback statistics.
 
@@ -50,7 +51,9 @@ Add `--debug` for decoder/platform diagnostics or `--perf` for playback statisti
 
 On macOS, **Command+Shift+P** also opens the palette. Media keys work while other
 apps have focus; previous/next navigate chapters or seek ten seconds when no
-chapter is available. Linux desktop media controls use MPRIS.
+chapter is available. Linux desktop media controls use MPRIS. The player omits
+URLs with credentials, query strings or fragments from MPRIS metadata. For
+YouTube videos with a known ID, it shares the standard watch link.
 
 ## Command palette
 
@@ -86,7 +89,8 @@ video ID across different link formats.
 
 Positions are stored in `$XDG_STATE_HOME/undefined-player/resume`, falling back
 to `~/.local/state/undefined-player/resume` when the variable is unset or relative.
-These paths apply on both Linux and macOS.
+These paths apply on both Linux and macOS. A symbolic link to an existing
+resume file stays in place. The player keeps the lock file beside the target.
 
 ## Crop and zoom
 
@@ -128,4 +132,6 @@ Some dimensions within that limit are also unsupported by Apple’s runtime.
 
 Subtitles start hidden. **S** shows the preselected embedded track; **J** cycles
 tracks. DVD/PGS bitmap subtitles retain their placement. Text and ASS dialogue
-use a bold monospace font with Unicode support; advanced ASS styling is ignored.
+use a bold monospace font with Unicode support. Overlapping lines appear
+together until each expires. The player ignores advanced ASS styling and skips
+individual cues that the subtitle decoder reports as invalid.

@@ -13,10 +13,13 @@ corner_radius = 12
 preferred_audio_language = en_US
 ```
 
-Palette changes create or update the file, preserving comments. Manual edits
-apply to the next video opened. Invalid syntax, unknown or duplicate keys, and
-out-of-range values cause defaults to be used; palette changes never overwrite
-an invalid file.
+Palette changes create or update the file, preserving comments. If the file
+is a symbolic link, changes update its target and leave the link in place.
+The player keeps a lock file beside the target, adding `.lock` to its name.
+Saving fails if the link is broken or points to anything other than a regular
+file. Manual edits apply to the next video opened. Invalid syntax, unknown or
+duplicate keys, and out-of-range values cause defaults to be used. Palette
+changes never overwrite an invalid file.
 
 ## Rounded corners
 

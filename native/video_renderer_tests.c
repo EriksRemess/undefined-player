@@ -1,5 +1,19 @@
 // Native library integration checks; pixel rendering is tested in Rust.
+#include <pango/pangocairo.h>
+
+static int fail_drawing;
+
+static void draw_layout(cairo_t *context, PangoLayout *layout)
+{
+    if (fail_drawing)
+        cairo_restore(context); // Unmatched restore puts Cairo in an error state.
+    else
+        pango_cairo_show_layout(context, layout);
+}
+
+#define pango_cairo_show_layout draw_layout
 #include "video_renderer.c"
+#undef pango_cairo_show_layout
 #include <assert.h>
 
 static void invisible_subtitles(void)
@@ -14,6 +28,10 @@ static void invisible_subtitles(void)
     renderer.text_subtitle_visible = true;
     assert(update_text_subtitle_texture(&renderer, "\302\255", 320, 2));
     assert(!renderer.text_subtitle_visible);
+    fail_drawing = 1;
+    assert(!update_text_subtitle_texture(&renderer, "Caption", 320, 3));
+    assert(renderer.text_subtitle_serial == 2);
+    fail_drawing = 0;
 }
 
 static void rotated_video(void)

@@ -7,7 +7,7 @@ use std::ffi::CStr;
 use std::mem::DropGuard;
 
 const WIDTH: usize = 1024;
-const PALETTE_Y: usize = 704;
+const PALETTE_Y: usize = METADATA_Y + 3 * LINE_ADVANCE + 6;
 const HEIGHT: usize = PALETTE_Y + 7 * LINE_ADVANCE;
 const SCALE: usize = 2;
 const BASE_HEIGHT: usize = 7 * SCALE;
@@ -30,8 +30,8 @@ const POSITION_Y: usize = 80;
 const DETAILS_Y: usize = 112;
 // Maximum advance, for adjacent lines with accents below and above.
 const LINE_ADVANCE: usize = GLYPH_HEIGHT + 2;
-const MAX_LINES: usize = 16;
-const METADATA_Y: usize = 608;
+const MAX_LINES: usize = 17;
+const METADATA_Y: usize = DETAILS_Y + MAX_LINES * LINE_ADVANCE + 2;
 const INSET: f32 = 32.0;
 
 struct PixelGlyph {
@@ -711,7 +711,11 @@ impl Overlays {
             );
         }
         let bottom = (height - INSET - (ACCENT_PAD + BASE_HEIGHT) as f32).max(0.0);
-        let metadata_top = INSET - ACCENT_PAD as f32;
+        let metadata_top = if top_alpha > 0.001 {
+            TOP_BAR_HEIGHT + 4.0
+        } else {
+            INSET - ACCENT_PAD as f32
+        };
         let metadata_scale = if self.metadata_height > 0 {
             1.0_f32
                 .min(((bottom - metadata_top - 12.0).max(0.0) * 0.5) / self.metadata_height as f32)
@@ -722,7 +726,7 @@ impl Overlays {
         let metadata_height = self.metadata_height as f32 * metadata_scale;
         if self.details_width > 0 && self.details_height > 0 {
             let (dw, dh) = (self.details_width as f32, self.details_height as f32);
-            let mut top = INSET - ACCENT_PAD as f32;
+            let mut top = metadata_top;
             if self.metadata_width > 0
                 && INSET + dw.min((width - 2.0 * INSET).max(0.0)) + 16.0
                     > width - INSET - metadata_width
@@ -744,13 +748,21 @@ impl Overlays {
         if self.palette_width > 0 {
             let panel_height = self.palette_height as f32;
             let available_width = (width - 2.0 * INSET).max(0.0);
-            let scale = 1.0_f32.min(available_width / self.palette_width as f32);
+            let top = metadata_top.max(INSET);
+            let end = if visibility.info > 0.001 || visibility.position > 0.001 {
+                bottom - 4.0
+            } else {
+                height - INSET
+            };
+            let scale = 1.0_f32
+                .min(available_width / self.palette_width as f32)
+                .min((end - top).max(0.0) / panel_height);
             if scale > 0.0 {
                 let w = self.palette_width as f32 * scale;
                 let h = panel_height * scale;
                 // Keep the pixel font on whole pixels, as in the info overlay.
                 let x = ((width - w) * 0.5).round();
-                let y = ((height - h) * 0.5).round();
+                let y = ((height - h) * 0.5).max(top).min(end - h).round();
                 let source = [
                     32.0,
                     PALETTE_Y as f32,
@@ -780,19 +792,31 @@ impl Overlays {
             );
         }
         let info_alpha = visibility.info.clamp(0.0, 1.0);
-        if self.info_width > 0 && info_alpha > 0.001 {
-            let iw = self.info_width as f32;
+        let position_alpha = visibility.position.clamp(0.0, 1.0);
+        let iw = if info_alpha > 0.001 {
+            self.info_width as f32
+        } else {
+            0.0
+        };
+        let pw = if position_alpha > 0.001 {
+            self.position_width as f32
+        } else {
+            0.0
+        };
+        let gap = if iw > 0.0 && pw > 0.0 { 16.0 } else { 0.0 };
+        let scale = ((width - 2.0 * INSET - gap) / (iw + pw).max(1.0)).clamp(0.0, 1.0);
+        let y = bottom + (ACCENT_PAD + BASE_HEIGHT) as f32 * (1.0 - scale);
+        let end = y + GLYPH_HEIGHT as f32 * scale;
+        if iw > 0.0 {
             add(
                 1,
                 [0.0, INFO_Y as f32, iw, (INFO_Y + GLYPH_HEIGHT) as f32],
-                [INSET, bottom, INSET + iw, bottom + GLYPH_HEIGHT as f32],
+                [INSET, y, INSET + iw * scale, end],
                 white(info_alpha),
             );
         }
-        let position_alpha = visibility.position.clamp(0.0, 1.0);
-        if self.position_width > 0 && position_alpha > 0.001 {
-            let pw = self.position_width as f32;
-            let x = (width - INSET - pw).max(INSET);
+        if pw > 0.0 {
+            let right = width - INSET;
             add(
                 1,
                 [
@@ -801,7 +825,7 @@ impl Overlays {
                     pw,
                     (POSITION_Y + GLYPH_HEIGHT) as f32,
                 ],
-                [x, bottom, x + pw, bottom + GLYPH_HEIGHT as f32],
+                [right - pw * scale, y, right, end],
                 white(position_alpha),
             );
         }

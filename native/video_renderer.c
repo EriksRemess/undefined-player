@@ -186,13 +186,18 @@ static bool update_text_subtitle_texture(UpVideoRenderer *renderer,
     pango_cairo_show_layout(context, render_layout);
     cairo_surface_flush(surface);
 
-    bool success = true;
     const unsigned char *glyphs = cairo_image_surface_get_data(surface);
     int glyph_stride = cairo_image_surface_get_stride(surface);
+    bool success = cairo_status(measure) == CAIRO_STATUS_SUCCESS &&
+                   cairo_status(context) == CAIRO_STATUS_SUCCESS &&
+                   cairo_surface_status(surface) == CAIRO_STATUS_SUCCESS &&
+                   glyphs && glyph_stride >= text_width;
+    if (!success)
+        set_error(renderer, "could not rasterize the text subtitle");
     bool has_glyphs = false;
-    for (int y = 0; y < text_height && !has_glyphs; y++) {
+    for (int y = 0; success && y < text_height && !has_glyphs; y++) {
         for (int x = 0; x < text_width; x++) {
-            if (glyphs[y * glyph_stride + x] != 0) {
+            if (glyphs[(size_t) y * glyph_stride + x] != 0) {
                 has_glyphs = true;
                 break;
             }

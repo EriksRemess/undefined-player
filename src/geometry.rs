@@ -168,6 +168,17 @@ impl WindowGeometry {
         {
             return HitRegion::Close;
         }
+        // The timeline uses physical pixels. A ten-logical-pixel border
+        // would cover the track and both endpoints at 2x and above.
+        let edge_x = RESIZE_BORDER * self.scale_x.min(1.0);
+        let edge_y = RESIZE_BORDER * self.scale_y.min(1.0);
+        if y >= self.height - (inset + f64::from(SCRUBBER_HIT_HEIGHT)) * self.scale_y
+            && y < self.height - (inset * self.scale_y).max(edge_y)
+            && x > edge_x
+            && x < self.width - edge_x
+        {
+            return HitRegion::Scrubber;
+        }
         let left = x <= RESIZE_BORDER;
         let right = x >= self.width - RESIZE_BORDER;
         let top = y <= RESIZE_BORDER;
@@ -181,11 +192,6 @@ impl WindowGeometry {
             (_, _, _, true) => HitRegion::Bottom,
             (true, _, _, _) => HitRegion::Left,
             (_, true, _, _) => HitRegion::Right,
-            _ if y >= self.height - (inset + f64::from(SCRUBBER_HIT_HEIGHT)) * self.scale_y
-                && y < self.height - inset * self.scale_y =>
-            {
-                HitRegion::Scrubber
-            }
             _ => HitRegion::Content,
         }
     }
@@ -213,7 +219,15 @@ impl WindowGeometry {
     }
 
     pub(crate) fn scrubber_target(self, x: f64, y: f64, duration: f64) -> Option<f64> {
-        if !duration.is_finite() || duration <= 0.0 || self.hit(x, y) != HitRegion::Scrubber {
+        if self.hit(x, y) != HitRegion::Scrubber {
+            return None;
+        }
+        self.drag_target(x, duration)
+    }
+
+    // Once the timeline captures the pointer only horizontal motion matters.
+    pub(crate) fn drag_target(self, x: f64, duration: f64) -> Option<f64> {
+        if !x.is_finite() || !duration.is_finite() || duration <= 0.0 {
             return None;
         }
         let margin = (f64::from(SCRUBBER_MARGIN) + self.inset()) * self.scale_x;
@@ -253,6 +267,54 @@ pub extern "C" fn up_input_hit_test_rounded(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn captured_timeline_drag_follows_the_pointer_outside_the_track() {
+        for scale in [1, 2, 3] {
+            let g = WindowGeometry::new(640, 360, 640 * scale, 360 * scale)
+                .unwrap()
+                .with_radius(15.0 * scale as f32);
+            for (x, y, expected) in [
+                (-20.0, 348.0, 0.0),
+                (320.0, 250.0, 50.0),
+                (660.0, 370.0, 100.0),
+            ] {
+                assert_eq!(g.scrubber_target(x, y, 100.0), None);
+                assert_eq!(g.drag_target(x, 100.0), Some(expected));
+            }
+            assert_eq!(g.drag_target(f64::NAN, 100.0), None);
+            assert_eq!(g.drag_target(2.0, f64::INFINITY), None);
+        }
+    }
+
+    #[test]
+    fn visible_timeline_and_chapter_dots_accept_clicks_at_high_dpi() {
+        for scale in [1, 2, 3] {
+            for radius in [0.0, 15.0, 32.0] {
+                let width = 1280 * scale;
+                let height = 720 * scale;
+                let radius = radius * scale as f32;
+                let geometry = WindowGeometry::new(1280, 720, width, height)
+                    .unwrap()
+                    .with_radius(radius);
+                let inset = f64::from(corner_inset(radius));
+                let margin = inset + f64::from(SCRUBBER_MARGIN);
+                let y = (f64::from(height) - inset - 18.0) / f64::from(scale);
+                for (i, progress) in [0.0, 0.5, 1.0].into_iter().enumerate() {
+                    let x =
+                        (margin + progress * (f64::from(width) - 2.0 * margin)) / f64::from(scale);
+                    assert_eq!(geometry.chapter_hover(x, y, &[0.0, 0.5, 1.0]), Some(i));
+                    assert_eq!(
+                        geometry.hit(x, y),
+                        HitRegion::Scrubber,
+                        "{scale}x at {x},{y}"
+                    );
+                    let target = geometry.scrubber_target(x, y, 100.0).unwrap();
+                    assert!((target - 100.0 * progress).abs() < 1e-8);
+                }
+            }
+        }
+    }
 
     #[test]
     fn chapter_hover_uses_physical_dot_positions_at_all_scales() {
@@ -351,7 +413,8 @@ mod tests {
             assert_eq!(geometry.hit(640.0, 719.0), HitRegion::Bottom);
             assert_eq!(geometry.hit(640.0, 701.0), HitRegion::Scrubber);
             assert_eq!(geometry.scrubber_target(640.0, 701.0, 100.0), Some(50.0));
-            assert_eq!(geometry.scrubber_target(640.0, 710.0, 100.0), None);
+            let resize_edge = 720.0 - 10.0 * 720.0 / f64::from(ph);
+            assert_eq!(geometry.scrubber_target(640.0, resize_edge, 100.0), None);
         }
     }
 

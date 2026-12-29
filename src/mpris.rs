@@ -63,6 +63,9 @@ impl State {
     }
 
     fn command(&mut self, root: bool, method: &[u8], track_id: Option<&CStr>, value: i64) {
+        if self.commands.back() == Some(&MprisCommand::Quit) {
+            return;
+        }
         let command = match (root, method) {
             (true, b"Quit") => MprisCommand::Quit,
             (false, b"Play") => MprisCommand::Play,
@@ -196,7 +199,17 @@ fn file_uri(path: &Path) -> Option<CString> {
 fn source_uri(source: &MediaSource) -> Option<CString> {
     match source {
         MediaSource::File(path) => file_uri(path),
+        MediaSource::YouTube {
+            resume_id: Some(id),
+            ..
+        } => CString::new(format!("https://www.youtube.com/watch?v={id}")).ok(),
         MediaSource::Http(url) | MediaSource::YouTube { url, .. } => {
+            // MPRIS metadata is public on the session bus. Do not publish
+            // credentials or signed request parameters.
+            let authority = url.split_once("://")?.1.split('/').next()?;
+            if authority.contains('@') || url.contains(['?', '#']) {
+                return None;
+            }
             CString::new(url.as_bytes()).ok()
         }
     }
@@ -350,6 +363,20 @@ mod tests {
     }
 
     #[test]
+    fn pending_quit_survives_a_burst_of_transport_commands() {
+        let source = MediaSource::File(Path::new("/tmp/video.mkv").into());
+        let mut state = State::new(c"Video", None, &source, 100);
+        state.command(false, b"Pause", None, 0);
+        state.command(true, b"Quit", None, 0);
+        for i in 0..2 * COMMAND_CAPACITY {
+            state.command(false, b"Seek", None, i as i64);
+        }
+        assert_eq!(state.commands.pop_front(), Some(MprisCommand::Pause));
+        assert_eq!(state.commands.pop_front(), Some(MprisCommand::Quit));
+        assert!(state.commands.is_empty());
+    }
+
+    #[test]
     fn commands_are_bounded_ordered_and_track_scoped() {
         let source = MediaSource::File(Path::new("/tmp/video.mkv").into());
         let mut state = State::new(c"Video", None, &source, 100);
@@ -425,6 +452,31 @@ mod tests {
         let metadata = empty.property(false, b"Metadata").unwrap();
         assert!(metadata.artist.is_null() && metadata.art_uri.is_null());
     }
+    #[test]
+    fn desktop_metadata_omits_private_network_url_components() {
+        for url in [
+            "https://user:password@media.example/movie.mkv",
+            "https://media.example/movie.mkv?signature=secret",
+            "https://media.example/movie.mkv#token",
+        ] {
+            let source = MediaSource::Http(url.into());
+            let state = State::new(c"Video", None, &source, 100);
+            assert!(state.property(false, b"Metadata").unwrap().uri.is_null());
+            assert_eq!(source.as_bytes(), url.as_bytes());
+        }
+        let youtube = MediaSource::YouTube {
+            url: "https://youtu.be/dQw4w9WgXcQ?si=tracking".into(),
+            stream: "https://cdn.example/stream?signature=secret".into(),
+            title: "Video".into(),
+            channel: None,
+            resume_id: Some("dQw4w9WgXcQ".into()),
+        };
+        assert_eq!(
+            source_uri(&youtube).unwrap().as_c_str(),
+            c"https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        );
+    }
+
     #[test]
     fn metadata_uris_preserve_special_and_non_utf8_filenames() {
         assert_eq!(

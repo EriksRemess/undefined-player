@@ -49,6 +49,18 @@ fn bounded_decode_preserves_frames_under_backpressure() {
     child("bounded-decode");
 }
 #[test]
+fn draining_reordered_video_respects_backpressure() {
+    child("bounded-reordered");
+}
+#[test]
+fn seek_preroll_respects_backpressure() {
+    child("bounded-seek");
+}
+#[test]
+fn short_audio_segments_do_not_block_buffered_video() {
+    child("short-audio-segment");
+}
+#[test]
 fn damaged_video_packet_recovers_at_a_keyframe() {
     child("damaged-video");
 }
@@ -88,6 +100,10 @@ fn timeline_seek_can_reach_the_last_frame_of_a_short_clip() {
     child("seek-short-clip");
 }
 #[test]
+fn rejected_timeline_seek_preserves_playback() {
+    child("seek-unavailable");
+}
+#[test]
 fn seeks_preserve_the_displayed_picture_on_a_millisecond_time_base() {
     child("seek-millisecond-time-base");
 }
@@ -116,8 +132,24 @@ fn worker_seek_completes_before_delayed_audio() {
     child("worker-delayed-audio-seek");
 }
 #[test]
+fn worker_seek_uses_video_already_sent_to_playback() {
+    child("worker-seek-in-transit");
+}
+#[test]
 fn decoded_frames_preserve_interlacing_and_field_order() {
     child("interlacing");
+}
+#[test]
+fn converted_subtitles_preserve_literal_braces_and_clean_track_titles() {
+    child("subtitle-text");
+}
+#[test]
+fn ass_drawing_events_leave_active_dialogue_visible() {
+    child("subtitle-drawings");
+}
+#[test]
+fn malformed_subtitle_does_not_stop_video_or_later_cues() {
+    child("subtitle-damaged");
 }
 #[test]
 fn pictures_override_incorrect_interlacing_flags() {
@@ -147,6 +179,12 @@ fn delayed_video_does_not_block_startup() {
 #[test]
 fn hls_master_selects_highest_quality() {
     child("hls-quality");
+}
+
+#[test]
+#[ignore = "requires a loopback HTTP listener"]
+fn rejected_hls_segments_are_not_clean_eof() {
+    child("hls-http-errors");
 }
 
 #[test]
@@ -190,7 +228,7 @@ fn decode_one_audio_packet(media: &mut Media) {
     for _ in 0..128 {
         assert!(unsafe { ffi::up_av_read_frame(media.format, media.packet) } >= 0);
         let is_audio = unsafe { ffi::up_av_packet_stream_index(media.packet) } == stream;
-        let result = unsafe { media.decode_packet() };
+        let result = unsafe { media.decode_packet(usize::MAX) };
         unsafe { ffi::up_av_packet_unref(media.packet) };
         result.unwrap();
         if is_audio {
@@ -227,6 +265,85 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+fn check_hls_errors(fixture: &Fixture) {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    let segment = fixture.generate(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=64x64:r=10:d=8",
+            "-c:v",
+            "mpeg2video",
+        ],
+        "start.ts",
+    );
+    let data = std::fs::read(segment).unwrap();
+    let manifest = b"#EXTM3U\n#EXT-X-TARGETDURATION:8\n#EXTINF:8,\nstart.ts\n#EXTINF:8,\ntail.ts\n#EXT-X-ENDLIST\n";
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = server.local_addr().unwrap();
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            for connection in server.incoming() {
+                let mut stream = connection.unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut lines = BufReader::new(&stream).lines();
+                let Some(Ok(request)) = lines.next() else {
+                    break;
+                };
+                for line in lines {
+                    if line.unwrap().is_empty() {
+                        break;
+                    }
+                }
+                let path = request.split_whitespace().nth(1).unwrap();
+                let (status, file) = path.trim_start_matches('/').split_once('/').unwrap();
+                let (code, body): (&str, &[u8]) = match file {
+                    "index.m3u8" => ("200", manifest),
+                    "start.ts" => ("200", &data),
+                    "tail.ts" if status == "200" => ("200", &data),
+                    "tail.ts" => (status, &[]),
+                    _ => ("404", &[]),
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {code} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(body);
+            }
+        });
+        let _shutdown = std::mem::DropGuard::new(address, |addr| {
+            let _ = TcpStream::connect(addr);
+        });
+        for status in [200, 400, 401, 403, 404, 429, 500] {
+            let url = format!("http://{address}/{status}/index.m3u8");
+            let source = crate::source::MediaSource::Http(url);
+            let media = unsafe { Media::open(&source, None, false) }.unwrap();
+            let mut count = 0;
+            let error = loop {
+                let ret = unsafe { ffi::up_av_read_frame(media.format, media.packet) };
+                if ret < 0 {
+                    break ret;
+                }
+                unsafe { ffi::up_av_packet_unref(media.packet) };
+                count += 1;
+            };
+            assert!(count > 0);
+            assert_eq!(
+                crate::decoder::ffmpeg_error_is_eof(error),
+                status == 200,
+                "HTTP {status} ended with {}",
+                crate::decoder::ffmpeg_error(error)
+            );
+        }
+    });
 }
 
 #[test]
@@ -429,6 +546,39 @@ fn playback_child() {
             crop.update(&frame, true);
             assert!(crop.unavailable());
         }
+        "worker-seek-in-transit" => {
+            let path = fixture.generate(
+                &[
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=s=64x64:r=10:d=1",
+                    "-itsoffset",
+                    "0.7",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=sample_rate=48000:duration=0.3",
+                    "-c:v",
+                    "ffv1",
+                    "-c:a",
+                    "pcm_s16le",
+                ],
+                "in-transit.mkv",
+            );
+            let mut media = unsafe { Media::open(&path, None, false) }.unwrap();
+            unsafe { media.seek(0.25) }.unwrap();
+            unsafe { media.fill_queues() }.unwrap();
+            assert!(media.eof);
+            // Simulate publication between receive_frames and seek_anchor.
+            let frames = std::mem::take(&mut media.video_queue);
+            let pts = frames.front().unwrap().pts;
+            assert_eq!(unsafe { media.finish_seek(None, frames.len(), 0.25) }, None);
+            assert_eq!(
+                unsafe { media.finish_seek(Some(pts), frames.len(), 0.25) },
+                Some(0.25)
+            );
+        }
         "worker-delayed-audio-seek" => {
             let path = fixture.generate(
                 &[
@@ -558,6 +708,40 @@ fn playback_child() {
                 );
             }
         }
+        "seek-unavailable" => {
+            let path = fixture.generate(
+                &[
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=s=64x64:r=25:d=2",
+                    "-c:v",
+                    "ffv1",
+                ],
+                "rejected.mkv",
+            );
+            let mut media = unsafe { Media::open(&path, None, false) }.unwrap();
+            unsafe { media.fill_initial_queues() }.unwrap();
+            let mut clock = WallClock::new(0.25);
+            clock.set_paused(true);
+            let before = clock.now();
+            let mut notice = crate::presentation::PositionNotice::new();
+            // Unknown timelines cannot clamp a jump to the end of the file.
+            // Use a target the demuxer cannot represent to force rejection.
+            let result = unsafe {
+                crate::playback::seek_to(&mut media, &mut clock, &mut notice, 1e30, 0.0, None)
+            };
+            assert_eq!(result, Ok(None));
+            assert_eq!(clock.now(), before);
+            assert!(notice.text.is_some());
+            let mut frames = 0;
+            while !media.eof {
+                frames += media.video_queue.len();
+                media.video_queue.clear();
+                unsafe { media.fill_queues() }.unwrap();
+            }
+            assert_eq!(frames + media.video_queue.len(), 50);
+        }
         "seek-short-clip" => {
             let path = fixture.generate(
                 &[
@@ -586,6 +770,7 @@ fn playback_child() {
                         Some(duration),
                     )
                 }
+                .unwrap()
                 .unwrap();
                 unsafe { media.fill_initial_queues() }.unwrap();
                 assert_eq!(media.video_queue.front().unwrap().pts, 0.03);
@@ -672,10 +857,10 @@ fn playback_child() {
             let mut media = unsafe { Media::open(&path, None, false) }.unwrap();
             unsafe { ffi::up_av_decoder_skip_nonkey(media.video.as_ptr(), 1) };
             while unsafe { ffi::up_av_read_frame(media.format, media.packet) } >= 0 {
-                unsafe { media.decode_packet() }.unwrap();
+                unsafe { media.decode_packet(usize::MAX) }.unwrap();
                 unsafe { ffi::up_av_packet_unref(media.packet) };
             }
-            unsafe { media.drain() }.unwrap();
+            unsafe { media.drain(usize::MAX) }.unwrap();
             assert_eq!(
                 media.video_queue.len(),
                 2,
@@ -763,7 +948,12 @@ fn playback_child() {
                 "seeking retained a stale compressed packet"
             );
         }
-        "bounded-decode" => {
+        "bounded-decode" | "bounded-reordered" | "bounded-seek" => {
+            let codec = if case == "bounded-reordered" {
+                "libx264"
+            } else {
+                "ffv1"
+            };
             let path = fixture.generate(
                 &[
                     "-f",
@@ -773,11 +963,14 @@ fn playback_child() {
                     "-t",
                     "1",
                     "-c:v",
-                    "ffv1",
+                    codec,
                 ],
                 "bounded.mkv",
             );
             let mut media = unsafe { Media::open(&path, None, false) }.unwrap();
+            if case == "bounded-seek" {
+                unsafe { media.seek(0.05) }.unwrap();
+            }
             unsafe { media.fill_queues_step(0) }.unwrap();
             assert!(media.video_queue.is_empty() && !media.eof);
             let mut timestamps = Vec::new();
@@ -785,7 +978,8 @@ fn playback_child() {
                 unsafe { media.fill_queues_step(1) }.unwrap();
                 assert!(
                     media.video_queue.len() <= 1,
-                    "backpressure exceeded the available slot"
+                    "backpressure exceeded the available slot with {} frames",
+                    media.video_queue.len()
                 );
                 if let Some(frame) = media.video_queue.pop_front() {
                     timestamps.push(frame.pts);
@@ -796,6 +990,18 @@ fn playback_child() {
             }
             assert_eq!(timestamps.len(), 12, "bounded handoff lost decoded frames");
             assert!(timestamps.windows(2).all(|times| times[1] > times[0]));
+            // Interrupt an in-progress drain or preroll with another seek.
+            unsafe { media.seek(0.05) }.unwrap();
+            for _ in 0..100 {
+                unsafe { media.fill_queues_step(1) }.unwrap();
+                if !media.video_queue.is_empty() {
+                    break;
+                }
+            }
+            assert_eq!(media.video_queue.pop_front().unwrap().pts, timestamps[0]);
+            unsafe { media.seek(0.52) }.unwrap();
+            unsafe { media.fill_initial_queues() }.unwrap();
+            assert_eq!(media.video_queue.front().unwrap().pts, timestamps[6]);
         }
         "mute" => {
             let control = AudioControl::default();
@@ -888,7 +1094,7 @@ fn playback_child() {
                     assert_ne!(index, unwanted, "discarded audio must not be read");
                     packets += usize::from(index == wanted);
                     if index == media.subtitle_tracks[0].decoder.stream_index {
-                        unsafe { media.decode_packet() }.unwrap();
+                        unsafe { media.decode_packet(usize::MAX) }.unwrap();
                     }
                     unsafe { ffi::up_av_packet_unref(media.packet) };
                 }
@@ -899,6 +1105,7 @@ fn playback_child() {
                 );
             }
         }
+        "hls-http-errors" => check_hls_errors(&fixture),
         "hls-quality" => {
             for (name, size, color) in [
                 ("low.ts", "64x64", "black"),
@@ -1163,6 +1370,7 @@ fn playback_child() {
                             duration,
                         )
                     }
+                    .unwrap()
                     .unwrap();
                     unsafe { media.fill_initial_queues() }.unwrap();
                     let frame = media.video_queue.front().unwrap();
@@ -1271,6 +1479,142 @@ fn playback_child() {
                         "{name}"
                     );
                 }
+            }
+        }
+        "subtitle-drawings" => {
+            let captions = fixture.0.join("subtitles.ass");
+            std::fs::write(&captions, concat!(
+                "[Script Info]\nScriptType: v4.00+\n[Events]\n",
+                "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+                "Dialogue: 0,0:00:00.00,0:00:00.90,Default,,0,0,0,,Hello\n",
+                "Dialogue: 1,0:00:00.20,0:00:00.60,Default,,0,0,0,,{\\p1}m 0 0 l 1 1\n",
+            )).unwrap();
+            let path = fixture.generate(
+                &[
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=s=64x64:r=5:d=1",
+                    "-i",
+                    captions.to_str().unwrap(),
+                    "-c:v",
+                    "ffv1",
+                    "-c:s",
+                    "copy",
+                ],
+                "drawing.mkv",
+            );
+            let mut media = unsafe { Media::open(&path, None, false) }.unwrap();
+            unsafe { media.fill_queues() }.unwrap();
+            assert_eq!(media.subtitle_queue.len(), 1);
+            let cue = media.subtitle_queue.front().unwrap();
+            assert!(
+                matches!(&cue.content, crate::subtitles::SubtitleContent::Text(t) if t == "Hello")
+            );
+            assert!((cue.end - 0.9).abs() < 0.001);
+        }
+        "subtitle-text" | "subtitle-damaged" => {
+            let captions = fixture.0.join("subtitles.srt");
+            std::fs::write(
+                &captions,
+                if case == "subtitle-damaged" {
+                    "1\n00:00:00,000 --> 00:00:00,400\nBad cue\n\n2\n00:00:00,500 --> 00:00:00,900\nValid cue\n"
+                } else {
+                    "1\n00:00:00,000 --> 00:00:00,900\nUse {x} and <i>italics</i>.\n"
+                },
+            )
+            .unwrap();
+            let path = fixture.generate(
+                &[
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=s=64x64:r=5:d=1",
+                    "-i",
+                    captions.to_str().unwrap(),
+                    "-c:v",
+                    "ffv1",
+                    "-c:s",
+                    "copy",
+                    "-metadata:s:s:0",
+                    "title=English\n\tCC\u{1b}",
+                ],
+                "subtitle.mkv",
+            );
+            if case == "subtitle-damaged" {
+                let mut bytes = std::fs::read(&path).unwrap();
+                let index = bytes.windows(7).position(|w| w == b"Bad cue").unwrap();
+                bytes[index] = 0xff;
+                std::fs::write(&path, bytes).unwrap();
+            }
+            let mut media = unsafe { Media::open(&path, None, false) }.unwrap();
+            unsafe { media.fill_queues() }.unwrap();
+            assert!(media.eof);
+            assert_eq!(media.video_queue.len(), 5);
+            assert_eq!(media.subtitle_queue.len(), 1);
+            let cue = media.subtitle_queue.front().unwrap();
+            let crate::subtitles::SubtitleContent::Text(text) = &cue.content else {
+                panic!("expected dialogue");
+            };
+            assert_eq!(
+                text,
+                if case == "subtitle-damaged" {
+                    "Valid cue"
+                } else {
+                    "Use {x} and italics."
+                }
+            );
+            assert_eq!(
+                media.subtitle_tracks[0].label.title.as_deref(),
+                Some("English CC")
+            );
+        }
+        "short-audio-segment" => {
+            let path = fixture.generate(
+                &[
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=64x64:rate=25:duration=1",
+                    "-itsoffset",
+                    "0.1",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=sample_rate=48000:duration=0.8",
+                    "-af",
+                    "asetpts='PTS+if(gte(T,0.1),0.2/TB,0)'",
+                    "-c:v",
+                    "ffv1",
+                    "-c:a",
+                    "pcm_s16le",
+                ],
+                "short-segment.mkv",
+            );
+            let mut media = unsafe { Media::open(&path, None, false) }.unwrap();
+            for target in [0.0, 0.05] {
+                if target > 0.0 {
+                    unsafe { media.seek(target) }.unwrap();
+                }
+                // End a worker step after demuxing, before decoding any video.
+                for _ in 0..100 {
+                    unsafe { media.fill_queues_step(0) }.unwrap();
+                    if unsafe { media.audio_full() } {
+                        break;
+                    }
+                }
+                assert!(unsafe { media.audio_full() } && media.video_queue.is_empty());
+                if target > 0.0 {
+                    assert_eq!(unsafe { media.finish_seek(None, 0, target) }, None);
+                }
+                unsafe { media.fill_initial_queues() }.unwrap();
+                assert!(unsafe { media.audio_full() });
+                assert!(!media.audio.as_ref().unwrap().resumed);
+                let expected = if target == 0.0 { 0.0 } else { 0.04 };
+                assert_eq!(
+                    media.video_queue.front().map(|frame| frame.pts),
+                    Some(expected)
+                );
             }
         }
         "audio-gaps" => {
@@ -1655,6 +1999,11 @@ fn playback_child() {
                 "delayed.mkv",
             );
             let mut media = unsafe { Media::open(&path, None, false) }.unwrap();
+            assert!(matches!(
+                unsafe { media.select_audio_track(1, 1e30) },
+                Err(crate::media::SeekError::Unavailable(_))
+            ));
+            assert_eq!(media.selected_audio_track, 0);
             unsafe { media.select_audio_track(1, 0.5) }.unwrap();
             let mut anchor = None;
             for _ in 0..128 {

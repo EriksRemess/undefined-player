@@ -3,12 +3,12 @@ use crate::{Result, ffi, presentation::format_position, source::MediaSource};
 use std::collections::BTreeMap;
 use std::env;
 use std::ffi::{CString, OsStr};
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::mem::DropGuard;
 use std::os::unix::{
     ffi::OsStrExt,
-    fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    fs::{MetadataExt, OpenOptionsExt},
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -143,22 +143,10 @@ impl Store {
     }
 
     fn update(&self, position: Option<f64>) -> Result<()> {
-        let directory = self.path.parent().ok_or("resume path has no parent")?;
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(directory)
-            .map_err(|e| e.to_string())?;
-        // Lock a separate inode: the data file itself is replaced by rename.
-        let lock = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(directory.join("resume.lock"))
-            .map_err(|e| e.to_string())?;
+        let (target, lock) = crate::config::prepare_file_update(&self.path)?;
         lock.lock().map_err(|e| e.to_string())?;
-        let mut entries = read_entries(&self.path)?;
+        let directory = target.parent().ok_or("resume path has no parent")?;
+        let mut entries = read_entries(&target)?;
         if let Some(seconds) = position.filter(|seconds| seconds.is_finite() && *seconds > 0.0) {
             // Check inside the transaction, after any newer writer has finished.
             if let Some(media) = &self.media {
@@ -210,7 +198,7 @@ impl Store {
                 )?;
             }
             file.sync_all()?;
-            fs::rename(&*temporary, &self.path)?;
+            fs::rename(&*temporary, &target)?;
             DropGuard::dismiss(temporary);
             File::open(directory)?.sync_all()
         })();
@@ -444,6 +432,55 @@ mod tests {
                 assert_eq!(store.load().unwrap(), None);
             }
             assert_eq!(store.load().unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn saves_and_removals_preserve_a_linked_resume_file() {
+        let fixture = Fixture::new();
+        let first = fixture.store("first");
+        let second = fixture.store("second");
+        first.update(Some(15.0)).unwrap();
+        let real = fixture.0.join("saved");
+        fs::rename(&first.path, &real).unwrap();
+        std::os::unix::fs::symlink("../saved", &first.path).unwrap();
+        second.update(Some(30.0)).unwrap();
+        assert!(first.path.is_symlink());
+        assert_eq!(first.load().unwrap(), Some(15.0));
+        first.update(None).unwrap();
+        assert!(first.path.is_symlink());
+        let entries = read_entries(&real).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[&second.key].seconds, 30.0);
+        fs::remove_file(real).unwrap();
+        assert!(second.update(Some(45.0)).is_err());
+        assert!(second.path.is_symlink());
+    }
+
+    #[test]
+    fn linked_and_direct_resume_writers_preserve_each_others_entries() {
+        let fixture = Fixture::new();
+        let mut stores = (0..8)
+            .map(|i| fixture.store(&format!("video-{i}")))
+            .collect::<Vec<_>>();
+        stores[0].update(Some(1.0)).unwrap();
+        let alias = fixture.0.join("linked-resume");
+        std::os::unix::fs::symlink(&stores[0].path, &alias).unwrap();
+        for store in stores.iter_mut().skip(1).step_by(2) {
+            store.path = alias.clone();
+        }
+        let start = std::sync::Barrier::new(stores.len());
+        std::thread::scope(|scope| {
+            for (i, store) in stores.iter().enumerate() {
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    store.update(Some(i as f64 + 10.0)).unwrap();
+                });
+            }
+        });
+        for (i, store) in stores.iter().enumerate() {
+            assert_eq!(store.load().unwrap(), Some(i as f64 + 10.0));
         }
     }
 

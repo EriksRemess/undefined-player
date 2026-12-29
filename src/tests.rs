@@ -224,11 +224,27 @@ fn requested_keys_map_to_requested_actions() {
 fn playback_end_restarts_only_when_looping() {
     use crate::playback::handle_playback_end;
     let mut pending = None;
-    assert!(!handle_playback_end(true, &mut pending));
+    let mut resume = crate::resume::Session::disabled();
+    assert!(!handle_playback_end(true, None, &mut pending, &mut resume));
     assert_eq!(pending, Some(0.0));
     pending = None;
-    assert!(handle_playback_end(false, &mut pending));
+    assert!(handle_playback_end(false, None, &mut pending, &mut resume));
     assert_eq!(pending, None);
+}
+
+#[test]
+fn reaching_the_end_during_a_drag_waits_for_the_user_to_release() {
+    let mut resume = crate::resume::Session::disabled();
+    for looping in [false, true] {
+        let mut pending = None;
+        assert!(!crate::playback::handle_playback_end(
+            looping,
+            Some(2.0),
+            &mut pending,
+            &mut resume
+        ));
+        assert_eq!(pending, None);
+    }
 }
 
 #[test]
@@ -525,24 +541,44 @@ fn ass_dialogue_is_reduced_to_overlay_text() {
     assert_eq!(
         subtitle_dialogue_text(
             "0,0,Default,,0,0,0,,{\\i1}Hello, world!\\NSecond line",
-            true
+            DialogueFormat::Ass
         ),
         "Hello, world!\nSecond line"
     );
     assert_eq!(
-        subtitle_dialogue_text("Français — 日本語 — 希布來語", false),
+        subtitle_dialogue_text("Français — 日本語 — 希布來語", DialogueFormat::Plain),
         "Français - 日本語 - 希布來語"
     );
 }
 
 #[test]
+fn ass_drawings_and_comments_are_not_dialogue() {
+    for (input, expected) in [
+        (r"{\pos(10,20)\p1}m 0 0 l 10 0 10 10{\p0}Hello", "Hello"),
+        (r"First{\p2}m 10 0 l 20 20{\r}\NSecond", "First\nSecond"),
+        (r"One{comment} two", "One two"),
+        (r"{\p1}m 0 0 l 1 1", ""),
+        (r"{\pos(1,2)\pbo5}Visible", "Visible"),
+    ] {
+        let line = format!("0,0,Default,,0,0,0,,{input}");
+        assert_eq!(subtitle_dialogue_text(&line, DialogueFormat::Ass), expected);
+    }
+}
+
+#[test]
 fn subtitle_text_preserves_literal_content_and_hides_ass_overrides() {
     assert_eq!(
-        subtitle_dialogue_text("Use {braces} and \\N literally\r\nSecond line", false),
+        subtitle_dialogue_text(
+            "Use {braces} and \\N literally\r\nSecond line",
+            DialogueFormat::Plain
+        ),
         "Use {braces} and \\N literally\nSecond line"
     );
     assert_eq!(
-        subtitle_dialogue_text("0,0,Default,,0,0,0,,{\\fn‘Quoted—Font’}Hello\\Nworld", true),
+        subtitle_dialogue_text(
+            "0,0,Default,,0,0,0,,{\\fn‘Quoted—Font’}Hello\\Nworld",
+            DialogueFormat::Ass
+        ),
         "Hello\nworld"
     );
 }

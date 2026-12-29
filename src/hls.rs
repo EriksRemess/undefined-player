@@ -144,13 +144,15 @@ fn select(master: &str) -> Option<String> {
                 .then_with(|| a.5.cmp(&b.5))
                 .then_with(|| b.0.cmp(&a.0))
         })?;
+    // Tags and their URIs occur in order, even with comments in between.
+    let mut removed = variants
+        .iter()
+        .filter(|v| v.0 != selected.0)
+        .flat_map(|v| [v.0, v.1])
+        .peekable();
     let mut output = String::with_capacity(master.len());
     for (index, line) in lines.iter().enumerate() {
-        if variants
-            .iter()
-            .any(|v| (index == v.0 || index == v.1) && v.0 != selected.0)
-            || line.starts_with("#EXT-X-I-FRAME-STREAM-INF:")
-        {
+        if removed.next_if_eq(&index).is_some() || line.starts_with("#EXT-X-I-FRAME-STREAM-INF:") {
             continue;
         }
         if let Some(media) = line.strip_prefix("#EXT-X-MEDIA:") {
@@ -198,6 +200,36 @@ mod tests {
 
     unsafe extern "C" fn collect_segment(opaque: *mut c_void, uri: *const c_char) {
         unsafe { collect_playlist(opaque, uri, 1) };
+    }
+
+    #[test]
+    fn filtering_many_variants_keeps_the_best_uri_and_its_groups() {
+        let mut master = String::from(concat!(
+            "#EXTM3U\n#EXT-X-VERSION:6\n",
+            "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"other\",URI=\"other.m3u8\"\n",
+            "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"main\",URI=\"audio.m3u8\"\n",
+        ));
+        let best = concat!(
+            "#EXT-X-STREAM-INF:BANDWIDTH=200000,RESOLUTION=1280x720,FRAME-RATE=60,AUDIO=\"main\"\n",
+            "# comment\n\nbest.m3u8?x=1,2\n",
+        );
+        for i in 0..12000 {
+            if i == 6000 {
+                master.push_str(best);
+            }
+            master.push_str(&format!(
+                "#EXT-X-STREAM-INF:BANDWIDTH={},RESOLUTION=1280x720,FRAME-RATE=30,AUDIO=\"other\"\n{i}.m3u8\n",
+                300000 + i
+            ));
+        }
+        master.push_str("#EXT-X-INDEPENDENT-SEGMENTS\n");
+        let output = select(&master).unwrap();
+        assert_eq!(
+            output,
+            format!(
+                "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"main\",URI=\"audio.m3u8\"\n{best}#EXT-X-INDEPENDENT-SEGMENTS\n"
+            )
+        );
     }
 
     #[test]

@@ -266,6 +266,145 @@ fn text_and_detail_buffers_are_bounded() {
 }
 
 #[test]
+fn full_processing_and_audio_details_fit_before_metadata() {
+    let mut overlays = Overlays::default();
+    // Ten video fields, three processing modes and four audio fields.
+    let details = "FIELD\n".repeat(16) + "AUDIO TITLE";
+    overlays
+        .update(
+            Content {
+                details: &details,
+                ..content("")
+            },
+            1280,
+        )
+        .unwrap();
+    overlays.update_metadata("TITLE", 1280).unwrap();
+    let last_y = DETAILS_Y + 16 * LINE_ADVANCE;
+    assert_eq!(overlays.details_height, 16 * LINE_ADVANCE + GLYPH_HEIGHT);
+    assert!(
+        overlays.text.pixels[last_y * WIDTH..(last_y + GLYPH_HEIGHT) * WIDTH]
+            .iter()
+            .any(|pixel| *pixel != 0)
+    );
+    assert!(DETAILS_Y + overlays.details_height <= METADATA_Y);
+}
+
+#[test]
+fn bottom_labels_share_the_available_width_without_overlap() {
+    let mut overlays = Overlays::default();
+    for width in [320, 640, 1280] {
+        let prepared = overlays
+            .prepare(
+                Content {
+                    info: "FPS: 29.970  SHOWN: 123456  DROPPED: 123",
+                    position: "1:23:45 / 2:30:00",
+                    ..content("")
+                },
+                Visibility {
+                    top_bar: 0.0,
+                    info: 1.0,
+                    position: 1.0,
+                    scrubber: None,
+                    chapter_markers: &[],
+                },
+                width,
+                180,
+            )
+            .unwrap();
+        let [_, stats, _, position] = prepared.parts else {
+            panic!("missing labels")
+        };
+        assert!(stats.dst[2] + 8.0 <= position.dst[0], "overlap at {width}");
+        assert_eq!(stats.dst[0], INSET);
+        assert_eq!(position.dst[2], width as f32 - INSET);
+        assert_eq!(stats.dst[1], position.dst[1]);
+        for part in [stats, position] {
+            let sx = (part.dst[2] - part.dst[0]) / (part.src[2] - part.src[0]);
+            let sy = (part.dst[3] - part.dst[1]) / (part.src[3] - part.src[1]);
+            assert!((sx - sy).abs() < 0.00001);
+        }
+    }
+}
+
+#[test]
+fn narrow_window_keeps_panels_between_title_and_time() {
+    let mut overlays = Overlays::default();
+    for palette in [false, true] {
+        let content = Content {
+            title: "THE FULL LENGTH OF THE TITLE",
+            details: if palette {
+                ""
+            } else {
+                "RESOLUTION: 1920X1080\nCODEC: AV1"
+            },
+            metadata: if palette { "" } else { "CHAPTER 3 / 20" },
+            palette: if palette {
+                "COMMAND PALETTE\nONE\nTWO\nTHREE\nFOUR\nFIVE"
+            } else {
+                ""
+            },
+            position: "1:23:45 / 2:30:00",
+            info: "FPS: 60",
+        };
+        let prepared = overlays
+            .prepare(
+                content,
+                Visibility {
+                    top_bar: 1.0,
+                    info: 1.0,
+                    position: 1.0,
+                    scrubber: None,
+                    chapter_markers: &[],
+                },
+                320,
+                180,
+            )
+            .unwrap();
+        let panels = prepared
+            .parts
+            .iter()
+            .filter(|part| part.texture == 1 && part.src[1] >= DETAILS_Y as f32);
+        assert!(panels.clone().next().is_some());
+        let bottom = prepared.parts.last().unwrap().dst[1];
+        for panel in panels {
+            assert!(
+                panel.dst[1] >= TOP_BAR_HEIGHT,
+                "overlaps title: {:?}",
+                panel.dst
+            );
+            assert!(panel.dst[3] < bottom, "overlaps time: {:?}", panel.dst);
+        }
+    }
+}
+
+#[test]
+fn palette_fits_a_short_wide_window() {
+    let mut overlays = Overlays::default();
+    let prepared = overlays
+        .prepare(
+            Content {
+                palette: &"OPTION\n".repeat(7),
+                ..content("")
+            },
+            Visibility {
+                top_bar: 0.0,
+                info: 0.0,
+                position: 0.0,
+                scrubber: None,
+                chapter_markers: &[],
+            },
+            1280,
+            180,
+        )
+        .unwrap();
+    assert!(!prepared.parts.is_empty());
+    for part in prepared.parts {
+        assert!(part.dst[1] >= 0.0 && part.dst[3] <= 180.0);
+    }
+}
+
+#[test]
 fn caches_track_content_and_title_width_without_truncating_keys() {
     let mut overlays = Overlays::default();
     let title = "A".repeat(600);
@@ -450,7 +589,7 @@ fn overlay_geometry_matches_controls_and_pixel_buffers() {
         }
     }
     assert_eq!(parts.parts[2].dst[1] + 1.0 + ACCENT_PAD as f32, 14.0);
-    assert_eq!(parts.parts[6].dst[1] + ACCENT_PAD as f32, INSET);
+    assert!(parts.parts[6].dst[1] >= TOP_BAR_HEIGHT);
     assert_eq!(parts.parts[8].dst[1] + ACCENT_PAD as f32, 674.0);
     assert_eq!(parts.parts[10].dst[1] + ACCENT_PAD as f32, 674.0);
     let expected_close = if cfg!(target_os = "macos") {

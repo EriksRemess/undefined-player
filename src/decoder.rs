@@ -46,10 +46,9 @@ pub(crate) unsafe fn stream_metadata(
     if pointer.is_null() {
         return None;
     }
-    let value = unsafe { CStr::from_ptr(pointer) }
-        .to_string_lossy()
-        .trim()
-        .to_owned();
+    let value = crate::metadata::single_line_metadata(
+        &unsafe { CStr::from_ptr(pointer) }.to_string_lossy(),
+    );
     (!value.is_empty()).then_some(value)
 }
 

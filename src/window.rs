@@ -268,6 +268,10 @@ impl Window {
             .scrubber_target(f64::from(x), f64::from(y), duration?)
     }
 
+    pub(crate) fn drag_target(&self, x: f32, duration: Option<f64>) -> Option<f64> {
+        self.geometry()?.drag_target(f64::from(x), duration?)
+    }
+
     pub(crate) fn set_minimum_size(&self) -> Result<()> {
         if unsafe { ffi::up_window_set_minimum_size(self.0, 320, 180) } == 0 {
             return Err(format!(

@@ -1,2 +1,9 @@
 /target
 
+# Debian package build outputs
+/debian/.debhelper/
+/debian/debhelper-build-stamp
+/debian/files
+/debian/undefined-player.debhelper.log
+/debian/undefined-player.substvars
+/debian/undefined-player/

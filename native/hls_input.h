@@ -34,8 +34,12 @@ struct HlsInput {
 
 static void hls_record_http_error(struct HlsInput *input, int result)
 {
-    if (result == AVERROR_HTTP_UNAUTHORIZED || result == AVERROR_HTTP_FORBIDDEN ||
-        result == AVERROR_HTTP_NOT_FOUND || result == AVERROR_HTTP_OTHER_4XX)
+    if (result == AVERROR_HTTP_BAD_REQUEST || result == AVERROR_HTTP_UNAUTHORIZED ||
+        result == AVERROR_HTTP_FORBIDDEN || result == AVERROR_HTTP_NOT_FOUND ||
+#ifdef AVERROR_HTTP_TOO_MANY_REQUESTS
+        result == AVERROR_HTTP_TOO_MANY_REQUESTS ||
+#endif
+        result == AVERROR_HTTP_OTHER_4XX || result == AVERROR_HTTP_SERVER_ERROR)
         atomic_store(&input->http_error, result);
 }
 

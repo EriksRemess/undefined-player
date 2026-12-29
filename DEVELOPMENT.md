@@ -79,6 +79,8 @@ tests require DejaVu fonts. No desktop or GPU is needed for these checks.
 
 The ignored `external_network_media_survives_long_pause` test uses `UP_TEST_URL`
 and pauses for `UP_TEST_PAUSE_SECONDS` (600 by default).
+Run `cargo test rejected_hls_segments -- --ignored` to check HTTP errors at the
+end of a stream. It serves a generated clip on a temporary loopback port.
 
 On a Mac with a desktop and supported GPU:
 
