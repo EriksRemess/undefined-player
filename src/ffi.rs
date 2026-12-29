@@ -546,6 +546,9 @@ unsafe extern "C" {
     pub fn up_audio_stream_pause(stream: *mut UpAudioStream) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
+    pub fn up_audio_stream_paused(stream: *mut UpAudioStream) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn up_audio_stream_set_gain(stream: *mut UpAudioStream, gain: f32)
     -> ::std::os::raw::c_int;
 }

@@ -237,6 +237,17 @@ lines that are still visible.
 
 ### Buffering and synchronization
 
+FFmpeg seeks and audio track changes run on the decode worker. The event loop
+keeps one request in flight and combines further jumps and track choices into
+one follow-up request. The worker publishes the result between the old and new
+frames on the same channel. Playback discards earlier frames only on success.
+The frame limit also applies while a request is pending, so the receiver must
+read the result even when the presentation queue is full.
+
+The event loop can pause SDL audio without waiting for the demuxer. A rejected
+seek retains the previous clock, audio queue and subtitles. AVFoundation
+controls stay on the main thread.
+
 The decode worker yields after an 8 ms work budget. Linux Vulkan decoding allows
 24 frames across decoder and handoff queues to retain decode-ahead at 4K/8K.
 Software decoding and VideoToolbox use a 256 MiB estimate, bounded to 4–24 frames.

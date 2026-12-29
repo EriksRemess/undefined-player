@@ -1,7 +1,9 @@
 use crate::clock::WallClock;
 use crate::decoder::VideoFrame;
 use crate::loader::Opened;
-use crate::media::{Media, SeekError};
+#[cfg(test)]
+use crate::media::Media;
+use crate::media::SeekError;
 use crate::metadata::{VideoInfo, source_display_title, source_title};
 use crate::mpris::{Mpris, MprisCommand, PlaybackStatus, seconds_to_microseconds};
 use crate::palette::{Palette, PaletteCommand, PaletteSeek, Tracks};
@@ -12,7 +14,7 @@ use crate::presentation::{
 use crate::renderer::{RendererOverlays, TextOverlay, VideoFrames};
 use crate::subtitles::SubtitleTrack;
 use crate::window::{Action, IdleCursor, Window, action_for_key};
-use crate::worker::DecodeWorker;
+use crate::worker::{DecodeWorker, SeekResult};
 use crate::{Result, ffi};
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString};
@@ -40,7 +42,7 @@ fn toggle_fullscreen(window: &Window, fullscreen: &mut bool) -> Result<()> {
 }
 
 /// # Safety
-/// The session must satisfy [`Media`]'s native resource invariants, including
+/// The session must satisfy [`crate::media::Media`]'s native resource invariants, including
 /// keeping SDL and its shared hardware device alive.
 pub(crate) unsafe fn set_playback_paused(
     decoder: &DecodeWorker,
@@ -52,8 +54,7 @@ pub(crate) unsafe fn set_playback_paused(
         return Ok(());
     }
     if requested {
-        let mut media = decoder.lock()?;
-        unsafe { media.sync_audio(clock.now(), true)? };
+        decoder.pause(clock.now())?;
     }
     // Resumption is scheduled by the event loop after any pending seek.
     clock.set_paused(requested);
@@ -94,26 +95,82 @@ pub(crate) fn handle_playback_end(
     }
 }
 
-/// # Safety
-/// The session must satisfy [`Media`]'s native resource invariants, including
-/// keeping SDL and its shared hardware device alive.
-pub(crate) unsafe fn seek_to(
-    media: &mut Media,
+#[derive(Clone, Copy)]
+struct AudioChange {
+    index: usize,
+    preference_saved: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Seek {
+    target: f64,
+    audio: Option<AudioChange>,
+}
+
+#[derive(Default)]
+struct SeekQueue {
+    active: Option<Seek>,
+    position: Option<f64>,
+    audio: Option<AudioChange>,
+}
+
+impl SeekQueue {
+    fn requested_position(&self, playback_start: f64) -> Option<f64> {
+        self.position
+            .or_else(|| self.active.map(|seek| seek.target - playback_start))
+    }
+
+    fn audio_index(&self, current: usize) -> usize {
+        self.audio
+            .or_else(|| self.active.and_then(|seek| seek.audio))
+            .map_or(current, |change| change.index)
+    }
+
+    fn start(
+        &mut self,
+        current: f64,
+        start: f64,
+        duration: Option<f64>,
+        audio_index: usize,
+    ) -> Option<Seek> {
+        if self.active.is_some() {
+            return None;
+        }
+        let audio = self
+            .audio
+            .take()
+            .filter(|change| change.index != audio_index);
+        if audio.is_none() && self.position.is_none() {
+            return None;
+        }
+        let target = self.position.take().map_or(current, |position| {
+            start + seek_position(position, duration)
+        });
+        self.active = Some(Seek { target, audio });
+        self.active
+    }
+}
+
+fn accept_seek(
+    result: SeekResult,
+    audio: Option<AudioChange>,
     clock: &mut WallClock,
     notice: &mut PositionNotice,
-    position: f64,
     playback_start: f64,
     duration: Option<f64>,
 ) -> Result<Option<f64>> {
-    let position = seek_position(position, duration);
-    let target = playback_start + position;
-    // Timeline seeks can require decoding a long GOP. Leave that work to the
-    // decode worker so the window continues dispatching compositor events.
-    let target = match unsafe { media.seek(target) } {
+    let target = match result {
         Ok(target) => target,
         Err(SeekError::Unavailable(error)) => {
             eprintln!("warning: {error}");
-            notice.show_text(c"SEEK UNAVAILABLE".to_owned());
+            let message = match audio {
+                Some(change) if change.preference_saved => {
+                    c"PREFERENCE SAVED; AUDIO SWITCH UNAVAILABLE"
+                }
+                Some(_) => c"AUDIO SWITCH UNAVAILABLE",
+                None => c"SEEK UNAVAILABLE",
+            };
+            notice.show_text(message.to_owned());
             return Ok(None);
         }
         Err(SeekError::Playback(error)) => return Err(error),
@@ -122,6 +179,20 @@ pub(crate) unsafe fn seek_to(
     let position = target - playback_start;
     notice.show(position, duration);
     Ok(Some(position))
+}
+
+#[cfg(test)]
+pub(crate) unsafe fn seek_to(
+    media: &mut Media,
+    clock: &mut WallClock,
+    notice: &mut PositionNotice,
+    position: f64,
+    playback_start: f64,
+    duration: Option<f64>,
+) -> Result<Option<f64>> {
+    let target = playback_start + seek_position(position, duration);
+    let result = unsafe { media.seek(target) };
+    accept_seek(result, None, clock, notice, playback_start, duration)
 }
 
 /// # Safety
@@ -254,7 +325,6 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
             chapters.target(0.0, true).is_some(),
         );
     }
-    let audio_control = media.audio_control();
     let mut external = crate::external::ExternalFiles::new(source.local_path());
     let decoder = DecodeWorker::start(media, source, perf_log);
     let mut clock = WallClock::new(clock_origin);
@@ -282,7 +352,8 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
     let mut chapter_heading = ChapterHeading::default();
     let mut position_notice = PositionNotice::new();
     let mut scrub_preview = None;
-    let mut pending_position = None;
+    let mut seeks = SeekQueue::default();
+    let mut loop_restart_failed = false;
     let mut pending_seek_anchor = None;
     let mut stats = PresentationStats::new();
     let mut last_info_refresh = Instant::now();
@@ -296,6 +367,12 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
     let mut report_max_frame_gap = Duration::ZERO;
     let mut last_native_overlay = Instant::now();
     while running {
+        let queued_position = seeks.position;
+        let seek_base = seeks.requested_position(playback_start).unwrap_or_else(|| {
+            chapters.playback_position(
+                pending_seek_anchor.unwrap_or_else(|| clock.now()) - playback_start,
+            )
+        });
         let was_opening = opening.busy();
         let mut volume = app.volume;
         let mut show_volume = false;
@@ -332,7 +409,7 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
                     top_bar.set_focused(false);
                     chapter_heading.hovered = None;
                     if let Some(target) = scrub_preview.take() {
-                        pending_position = Some(target);
+                        seeks.position = Some(target);
                     }
                     unsafe { ffi::up_platform_capture_mouse(0) };
                     redraw = true;
@@ -392,7 +469,7 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
                         let target = window
                             .drag_target(event.x, media_duration)
                             .unwrap_or(preview);
-                        pending_position = Some(target);
+                        seeks.position = Some(target);
                         position_notice.show(target, media_duration);
                         unsafe { ffi::up_platform_capture_mouse(0) };
                         redraw = true;
@@ -419,7 +496,7 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
                         } else if let Some(resume) = prompt.key(event.key) {
                             resume_session.choose(resume);
                             if resume {
-                                pending_position = Some(prompt.position);
+                                seeks.position = Some(prompt.position);
                             }
                             resume_prompt = None;
                             unsafe {
@@ -476,7 +553,7 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
                                 continue;
                             }
                             Some(PaletteCommand::AudioTrack(index)) => {
-                                if index == tracks.audio_index {
+                                if index == seeks.audio_index(tracks.audio_index) {
                                     continue;
                                 }
                                 requested_audio_track = Some(index);
@@ -519,7 +596,8 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
                                     .expect("generated status text contains no NUL bytes"),
                                 );
                                 if requested_audio_track.is_none()
-                                    || requested_audio_track == Some(tracks.audio_index)
+                                    || requested_audio_track
+                                        == Some(seeks.audio_index(tracks.audio_index))
                                 {
                                     continue;
                                 }
@@ -572,7 +650,7 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
                                 Some(("", 0))
                             }
                             (ffi::UpKey_UP_KEY_A, ffi::UP_MOD_SHIFT) => {
-                                Some(("audio ", tracks.audio_index))
+                                Some(("audio ", seeks.audio_index(tracks.audio_index)))
                             }
                             (ffi::UpKey_UP_KEY_J, ffi::UP_MOD_SHIFT) => Some((
                                 "subtitles ",
@@ -642,16 +720,11 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
                         Some(Action::Open(action)) => opening.activate(window, action),
                         Some(Action::Quit) => running = false,
                         Some(action @ (Action::PreviousChapter | Action::NextChapter)) => {
-                            let position = pending_position.unwrap_or_else(|| {
-                                chapters.playback_position(
-                                    pending_seek_anchor.unwrap_or_else(|| clock.now())
-                                        - playback_start,
-                                )
-                            });
+                            let position = seeks.position.unwrap_or(seek_base);
                             if let Some(target) =
                                 chapters.target(position, action == Action::NextChapter)
                             {
-                                pending_position = Some(target);
+                                seeks.position = Some(target);
                                 if let Some(index) = chapters.current(target) {
                                     chapter_heading.show(index, Instant::now());
                                 }
@@ -660,23 +733,19 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
                             }
                         }
                         Some(action @ (Action::SeekBackward | Action::SeekForward)) => {
-                            let current = chapters.playback_position(
-                                pending_seek_anchor.unwrap_or_else(|| clock.now()) - playback_start,
-                            );
                             match seek_command {
                                 Some(PaletteSeek::Relative(offset)) => queue_relative_seek(
-                                    &mut pending_position,
-                                    current,
+                                    &mut seeks.position,
+                                    seek_base,
                                     offset,
                                     media_duration,
                                 ),
                                 Some(PaletteSeek::Absolute(position)) => {
-                                    pending_position =
-                                        Some(seek_position(position, media_duration));
+                                    seeks.position = Some(seek_position(position, media_duration));
                                 }
                                 None => queue_relative_seek(
-                                    &mut pending_position,
-                                    current,
+                                    &mut seeks.position,
+                                    seek_base,
                                     if action == Action::SeekForward {
                                         SEEK_SECONDS
                                     } else {
@@ -701,6 +770,7 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
                         }
                         Some(Action::ToggleLoop) => {
                             looping.toggle();
+                            loop_restart_failed = false;
                             if let Some(mpris) = &mpris {
                                 mpris.options(app.volume.percent(), looping);
                             }
@@ -720,57 +790,13 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
                             mpris_stopped = false;
                         }
                         Some(Action::CycleAudio) if audio_track_count > 1 => {
-                            let next = requested_audio_track.unwrap_or_else(|| {
-                                next_track(tracks.audio_index, audio_track_count)
+                            let index = requested_audio_track.unwrap_or_else(|| {
+                                next_track(seeks.audio_index(tracks.audio_index), audio_track_count)
                             });
-                            let requested_target = clock.now();
-                            let mut media = decoder.lock()?;
-                            let playback_target =
-                                match unsafe { media.select_audio_track(next, requested_target) } {
-                                    Ok(target) => target,
-                                    Err(SeekError::Unavailable(error)) => {
-                                        eprintln!("warning: could not switch audio track: {error}");
-                                        position_notice.show_text(
-                                            if preference_saved {
-                                                c"PREFERENCE SAVED; AUDIO SWITCH UNAVAILABLE"
-                                            } else {
-                                                c"AUDIO SWITCH UNAVAILABLE"
-                                            }
-                                            .to_owned(),
-                                        );
-                                        redraw = true;
-                                        continue;
-                                    }
-                                    Err(SeekError::Playback(error)) => return Err(error),
-                                };
-                            // Clear presentation queues only after a successful
-                            // switch, while the decoder is still locked.
-                            renderer.reset_autocrop();
-                            previous_video = None;
-                            decoder.clear_frames(&mut video_queue, &mut current_video);
-                            decoder.clear_subtitles(&mut subtitle_queue, &mut subtitle_tracks);
-                            clock.seek(playback_target);
-                            pending_seek_anchor = Some(playback_target);
-                            chapters.seeked(playback_target - playback_start);
-                            tracks.audio_index = next;
-                            video_details = video_info.overlay_text(Some((
-                                tracks.audio_index,
-                                audio_track_count,
-                                &tracks.audio[tracks.audio_index],
-                            )));
-                            position_notice.show_text(track_status_text(
-                                "AUDIO",
-                                tracks.audio_index,
-                                audio_track_count,
-                                &tracks.audio[tracks.audio_index],
-                            ));
-                            if let Some(mpris) = &mpris {
-                                mpris.seeked(seconds_to_microseconds(
-                                    playback_target - playback_start,
-                                ));
-                            }
-                            redraw = true;
-                            new_frame_pending = true;
+                            seeks.audio = Some(AudioChange {
+                                index,
+                                preference_saved,
+                            });
                         }
                         Some(Action::ToggleSubtitles) if !tracks.subtitles.is_empty() => {
                             external.keep_selection();
@@ -818,15 +844,11 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
                         show_volume = true;
                     }
                     command @ (MprisCommand::NextChapter | MprisCommand::PreviousChapter) => {
-                        let position = pending_position.unwrap_or_else(|| {
-                            chapters.playback_position(
-                                pending_seek_anchor.unwrap_or_else(|| clock.now()) - playback_start,
-                            )
-                        });
+                        let position = seeks.position.unwrap_or(seek_base);
                         if let Some(target) =
                             chapters.target(position, command == MprisCommand::NextChapter)
                         {
-                            pending_position = Some(target);
+                            seeks.position = Some(target);
                             if let Some(index) = chapters.current(target) {
                                 chapter_heading.show(index, Instant::now());
                             }
@@ -853,16 +875,13 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
                         unsafe { set_playback_paused(&decoder, &mut clock, &mut paused, true)? };
                         mpris_stopped = true;
                         if media_duration.is_some() {
-                            pending_position = Some(0.0);
+                            seeks.position = Some(0.0);
                         }
                     }
                     MprisCommand::Seek(offset_us) => {
-                        let current = chapters.playback_position(
-                            pending_seek_anchor.unwrap_or_else(|| clock.now()) - playback_start,
-                        );
                         queue_relative_seek(
-                            &mut pending_position,
-                            current,
+                            &mut seeks.position,
+                            seek_base,
                             offset_us as f64 / 1_000_000.0,
                             media_duration,
                         );
@@ -870,14 +889,14 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
                     }
                     MprisCommand::SetPosition(position_us) => {
                         if media_duration.is_some() {
-                            pending_position = Some(position_us.max(0) as f64 / 1_000_000.0);
+                            seeks.position = Some(position_us.max(0) as f64 / 1_000_000.0);
                         }
                     }
                 }
             }
         }
         if show_volume {
-            audio_control.set_volume(volume)?;
+            decoder.audio_control.set_volume(volume)?;
             if native_playback {
                 decoder.lock()?.native_volume(volume);
             }
@@ -937,38 +956,71 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
                 redraw = true;
             }
         }
-        let mut seek_failed = false;
-        if let Some(position) = pending_position.take() {
-            let mut media = decoder.lock()?;
-            let position = unsafe {
-                seek_to(
-                    &mut media,
-                    &mut clock,
-                    &mut position_notice,
-                    position,
-                    playback_start,
-                    media_duration,
-                )?
-            };
-            if let Some(position) = position {
+        decoder.check_error()?;
+        if let Some(result) = decoder.receive_frames(&mut video_queue) {
+            let seek = seeks
+                .active
+                .take()
+                .expect("a seek result requires an active request");
+            let accepted = accept_seek(
+                result,
+                seek.audio,
+                &mut clock,
+                &mut position_notice,
+                playback_start,
+                media_duration,
+            )?;
+            loop_restart_failed = accepted.is_none() && seek.target == playback_start;
+            if let Some(position) = accepted {
                 renderer.reset_autocrop();
-                previous_video = None;
-                decoder.clear_frames(&mut video_queue, &mut current_video);
+                // Keep the last displayed picture for overlays until a frame
+                // from the new timeline is ready. Never use it for timing.
+                if current_video.is_some() {
+                    previous_video = current_video.take();
+                }
                 decoder.clear_subtitles(&mut subtitle_queue, &mut subtitle_tracks);
+                if let Some(change) = seek.audio {
+                    tracks.audio_index = change.index;
+                    let label = &tracks.audio[change.index];
+                    video_details =
+                        video_info.overlay_text(Some((change.index, audio_track_count, label)));
+                    position_notice.show_text(track_status_text(
+                        "AUDIO",
+                        change.index,
+                        audio_track_count,
+                        label,
+                    ));
+                }
                 if let Some(mpris) = &mpris {
                     mpris.seeked(seconds_to_microseconds(position));
                 }
                 pending_seek_anchor = Some(playback_start + position);
                 chapters.seeked(position);
-                new_frame_pending = true;
-            } else {
-                seek_failed = true;
+                new_frame_pending = false;
             }
             redraw = true;
         }
-        decoder.check_error()?;
-        decoder.receive_frames(&mut video_queue);
-        decoder.receive_subtitles(&mut subtitle_queue)?;
+
+        if let Some(seek) = seeks.start(
+            pending_seek_anchor.unwrap_or_else(|| clock.now()),
+            playback_start,
+            media_duration,
+            tracks.audio_index,
+        ) {
+            decoder.request_seek(seek.target, seek.audio.map(|change| change.index))?;
+            position_notice.show(seek.target - playback_start, media_duration);
+            redraw = true;
+        } else if seeks.position != queued_position
+            && let Some(position) = seeks.position
+        {
+            position_notice.show(seek_position(position, media_duration), media_duration);
+            redraw = true;
+        }
+        let seeking = seeks.active.is_some();
+        clock.set_paused(paused || seeking);
+        if !seeking {
+            decoder.receive_subtitles(&mut subtitle_queue)?;
+        }
         while let Some(subtitle) = subtitle_queue.pop_front() {
             let track = subtitle.track;
             if let Some(queue) = subtitle_tracks.get_mut(track) {
@@ -976,9 +1028,14 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
             }
         }
 
-        if let Some(target) = pending_seek_anchor
-            && let Some(playback_target) =
-                decoder.seek_anchor(current_video.as_ref(), &video_queue, target)?
+        if !seeking
+            && let Some(target) = pending_seek_anchor
+            && let Some(playback_target) = decoder.seek_anchor(
+                current_video.as_ref(),
+                previous_video.as_ref(),
+                &video_queue,
+                target,
+            )?
         {
             clock.seek(playback_target);
             pending_seek_anchor = None;
@@ -989,7 +1046,7 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
         // this machine), so the continuous audio-anchored wall clock is used
         // for video presentation instead of the quantized queue counter.
         let mut playback_time = pending_seek_anchor.unwrap_or_else(|| clock.now());
-        if let Some(mut media) = decoder.try_lock()? {
+        if !seeking && let Some(mut media) = decoder.try_lock()? {
             unsafe { media.sync_audio(playback_time, paused || pending_seek_anchor.is_some())? };
             if !paused
                 && pending_seek_anchor.is_none()
@@ -1015,7 +1072,7 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
                 video_info_pending = false;
             }
         }
-        if pending_seek_anchor.is_none() {
+        if !seeking && pending_seek_anchor.is_none() {
             resume_session.observe(playback_time - playback_start);
         }
         if let Some(mpris) = &mpris {
@@ -1047,10 +1104,9 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
             redraw |= external.tracks[index].update(playback_time - playback_start);
         }
 
-        if paused {
+        if paused || seeking {
             last_video_presented = None;
-        }
-        if !paused {
+        } else {
             let mut due_frames = 0;
             if video_queue
                 .front()
@@ -1092,7 +1148,7 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
                 new_frame_pending = true;
             }
         }
-        if current_video.is_none() && !video_queue.is_empty() {
+        if !seeking && current_video.is_none() && !video_queue.is_empty() {
             previous_video = std::mem::replace(&mut current_video, video_queue.pop_front());
             redraw = true;
             new_frame_pending = true;
@@ -1123,6 +1179,7 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
         if redraw
             && let Some(frame) = current_video
                 .as_ref()
+                .or(previous_video.as_ref())
                 .map(|queued| &queued.frame)
                 // Redraw on black after the answer too, so the old prompt
                 // clears while audio plays ahead of the first video frame.
@@ -1159,7 +1216,9 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
                 0.0
             };
             let scrubber = media_duration.map(|duration| {
-                let position = scrub_preview.unwrap_or(playback_time - playback_start);
+                let position = scrub_preview
+                    .or_else(|| seeks.requested_position(playback_start))
+                    .unwrap_or(playback_time - playback_start);
                 let progress = (position / duration).clamp(0.0, 1.0);
                 crate::overlay::Scrubber {
                     progress: progress as f32,
@@ -1183,8 +1242,14 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
             renderer.display(
                 VideoFrames {
                     current: frame,
-                    previous: previous_video.as_ref().map(|queued| &queued.frame),
-                    next: video_queue.front().map(|queued| &queued.frame),
+                    previous: current_video
+                        .as_ref()
+                        .and(previous_video.as_ref())
+                        .map(|queued| &queued.frame),
+                    next: current_video
+                        .as_ref()
+                        .and(video_queue.front())
+                        .map(|queued| &queued.frame),
                 },
                 width,
                 height,
@@ -1283,7 +1348,7 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
             report_max_frame_gap = Duration::ZERO;
         }
 
-        let playback_finished = if let Some(media) = decoder.try_lock()? {
+        let playback_finished = if !seeking && let Some(media) = decoder.try_lock()? {
             if native_playback {
                 // AVPlayer owns the final frame. The geometry placeholder may
                 // be timestamped within 100 ms of EOF after a seek.
@@ -1305,9 +1370,9 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
         };
         if playback_finished && resume_prompt.is_none() {
             if handle_playback_end(
-                looping && !seek_failed,
+                looping && !loop_restart_failed,
                 scrub_preview,
-                &mut pending_position,
+                &mut seeks.position,
                 &mut resume_session,
             ) && !opening.busy()
                 && !opening.choosing()
@@ -1330,6 +1395,50 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quick_jumps_and_track_changes_share_one_follow_up_seek() {
+        let mut seeks = SeekQueue {
+            position: Some(12.0),
+            audio: Some(AudioChange {
+                index: 1,
+                preference_saved: false,
+            }),
+            ..Default::default()
+        };
+        let first = seeks.start(8.0, 5.0, Some(60.0), 0).unwrap();
+        assert_eq!(first.target, 17.0);
+        assert_eq!(seeks.audio_index(0), 1);
+        let base = seeks.requested_position(5.0).unwrap();
+        queue_relative_seek(&mut seeks.position, base, 10.0, Some(60.0));
+        queue_relative_seek(&mut seeks.position, base, 10.0, Some(60.0));
+        seeks.audio = Some(AudioChange {
+            index: next_track(seeks.audio_index(0), 2),
+            preference_saved: false,
+        });
+        assert_eq!(seeks.requested_position(5.0), Some(32.0));
+        assert_eq!(seeks.audio_index(0), 0);
+        assert!(seeks.start(8.0, 5.0, Some(60.0), 0).is_none());
+        seeks.active.take();
+        let second = seeks.start(first.target, 5.0, Some(60.0), 1).unwrap();
+        assert_eq!(second.target, 37.0);
+        assert_eq!(second.audio.unwrap().index, 0);
+        seeks.active.take();
+        assert!(seeks.start(second.target, 5.0, Some(60.0), 0).is_none());
+    }
+
+    #[test]
+    fn returning_to_the_current_track_does_not_restart_playback() {
+        let mut seeks = SeekQueue::default();
+        for _ in 0..2 {
+            seeks.audio = Some(AudioChange {
+                index: next_track(seeks.audio_index(0), 2),
+                preference_saved: false,
+            });
+        }
+        assert!(seeks.start(10.0, 0.0, None, 0).is_none());
+        assert!(seeks.audio.is_none());
+    }
 
     #[test]
     fn repeats_adjust_volume_or_navigate_an_open_palette() {

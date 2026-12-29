@@ -1,6 +1,6 @@
 use crate::Result;
 use crate::decoder::VideoFrame;
-use crate::media::{Media, VIDEO_QUEUE_MAX};
+use crate::media::{Media, SeekError};
 use crate::source::MediaSource;
 use crate::subtitles::{SubtitleCue, SubtitleTrack};
 use std::collections::VecDeque;
@@ -14,9 +14,24 @@ pub(crate) struct DecodeWorker {
     running: Arc<AtomicBool>,
     fill_nanoseconds: Arc<AtomicU64>,
     outstanding_frames: Arc<AtomicUsize>,
-    frames: mpsc::Receiver<QueuedVideoFrame>,
+    output: mpsc::Receiver<Output>,
+    native_output: Option<mpsc::Sender<Output>>,
+    seeks: mpsc::Sender<Seek>,
+    pub(crate) audio_control: crate::audio::AudioControl,
     errors: mpsc::Receiver<String>,
     thread: Option<JoinHandle<()>>,
+}
+
+pub(crate) type SeekResult = std::result::Result<f64, SeekError>;
+
+struct Seek {
+    target: f64,
+    audio_track: Option<usize>,
+}
+
+enum Output {
+    Frame(QueuedVideoFrame),
+    Seeked(SeekResult),
 }
 
 pub(crate) struct QueuedVideoFrame {
@@ -38,10 +53,13 @@ impl DecodeWorker {
     pub(crate) fn start(media: Media, source: MediaSource, measure_performance: bool) -> Self {
         let running = media.interrupt_token();
         let audio_control = media.audio_control();
+        let fallback_control = audio_control.clone();
+        let (sender, output) = mpsc::channel();
+        let native_output = media.is_native().then(|| sender.clone());
+        let (seeks, requests) = mpsc::channel::<Seek>();
         let media = Arc::new(Mutex::new(media));
         let fill_nanoseconds = Arc::new(AtomicU64::new(0));
         let outstanding_frames = Arc::new(AtomicUsize::new(0));
-        let (frame_sender, frames) = mpsc::channel();
         let (error_sender, errors) = mpsc::channel();
         let thread_media = Arc::clone(&media);
         let thread_running = Arc::clone(&running);
@@ -52,6 +70,19 @@ impl DecodeWorker {
                 let started = Instant::now();
                 let result = match thread_media.lock() {
                     Ok(mut media) => {
+                        if let Ok(request) = requests.try_recv() {
+                            let result = match request.audio_track {
+                                Some(index) => unsafe {
+                                    media.select_audio_track(index, request.target)
+                                },
+                                None => unsafe { media.seek(request.target) },
+                            };
+                            let fatal = matches!(result, Err(SeekError::Playback(_)));
+                            if sender.send(Output::Seeked(result)).is_err() || fatal {
+                                return;
+                            }
+                            continue;
+                        }
                         let capacity = media.video_queue_capacity();
                         let available = capacity
                             .saturating_sub(thread_outstanding_frames.load(Ordering::Acquire));
@@ -65,7 +96,15 @@ impl DecodeWorker {
                             eprintln!(
                                 "warning: hardware decoding failed ({error}); restarting with software decoding"
                             );
-                            let target = unsafe { media.audio_clock() }.unwrap_or(0.0);
+                            // Unplayed samples can belong to a later segment.
+                            // Preserve a seek until audio has actually advanced.
+                            let audio_clock = unsafe { media.audio_clock() };
+                            let first_audio =
+                                media.audio.as_ref().and_then(|audio| audio.first_pts);
+                            let target = match (media.video_seek_target, audio_clock) {
+                                (Some(target), time) if time == first_audio => target,
+                                (_, time) => time.unwrap_or(0.0),
+                            };
                             let selected_audio_track = media.selected_audio_track;
                             result = unsafe {
                                 Media::open_with_controls(
@@ -73,7 +112,7 @@ impl DecodeWorker {
                                     None,
                                     measure_performance,
                                     Arc::clone(&thread_running),
-                                    audio_control.clone(),
+                                    fallback_control.clone(),
                                 )
                             }
                             .and_then(|mut replacement| {
@@ -93,11 +132,11 @@ impl DecodeWorker {
                                 break;
                             };
                             thread_outstanding_frames.fetch_add(1, Ordering::Release);
-                            if frame_sender
-                                .send(QueuedVideoFrame {
+                            if sender
+                                .send(Output::Frame(QueuedVideoFrame {
                                     frame,
                                     outstanding_frames: Arc::clone(&thread_outstanding_frames),
-                                })
+                                }))
                                 .is_err()
                             {
                                 return;
@@ -123,7 +162,10 @@ impl DecodeWorker {
             running,
             fill_nanoseconds,
             outstanding_frames,
-            frames,
+            output,
+            native_output,
+            seeks,
+            audio_control,
             errors,
             thread: Some(thread),
         }
@@ -150,18 +192,58 @@ impl DecodeWorker {
         }
     }
 
-    pub(crate) fn receive_frames(&self, queue: &mut VecDeque<QueuedVideoFrame>) {
-        while queue.len() < VIDEO_QUEUE_MAX {
-            match self.frames.try_recv() {
-                Ok(frame) => queue.push_back(frame),
-                Err(mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected) => break,
+    pub(crate) fn pause(&self, time: f64) -> Result<()> {
+        if self.native_output.is_some() {
+            unsafe { self.lock()?.sync_audio(time, true) }
+        } else {
+            self.audio_control.pause()
+        }
+    }
+
+    pub(crate) fn request_seek(&self, target: f64, audio_track: Option<usize>) -> Result<()> {
+        if let Some(output) = &self.native_output {
+            // AVPlayer calls belong on the main thread. Publish the outcome
+            // before unlocking so its new geometry follows the same ordering.
+            let mut media = self.lock()?;
+            let result = unsafe { media.seek(target) };
+            output
+                .send(Output::Seeked(result))
+                .map_err(|_| "decoder stopped".to_owned())
+        } else {
+            self.audio_control.pause()?;
+            self.seeks
+                .send(Seek {
+                    target,
+                    audio_track,
+                })
+                .map_err(|_| "decoder stopped".to_owned())
+        }
+    }
+
+    pub(crate) fn receive_frames(
+        &self,
+        queue: &mut VecDeque<QueuedVideoFrame>,
+    ) -> Option<SeekResult> {
+        // The outstanding-frame budget bounds the queue. Read the marker even
+        // at capacity, and leave all frames following it for the next poll.
+        while let Ok(message) = self.output.try_recv() {
+            match message {
+                Output::Frame(frame) => queue.push_back(frame),
+                Output::Seeked(result) => {
+                    if result.is_ok() {
+                        queue.clear();
+                    }
+                    return Some(result);
+                }
             }
         }
+        None
     }
 
     pub(crate) fn seek_anchor(
         &self,
         current: Option<&QueuedVideoFrame>,
+        previous: Option<&QueuedVideoFrame>,
         queue: &VecDeque<QueuedVideoFrame>,
         target: f64,
     ) -> Result<Option<f64>> {
@@ -171,7 +253,11 @@ impl DecodeWorker {
         let video_pts = current
             .or_else(|| queue.front())
             .map(|frame| frame.frame.pts);
-        Ok(unsafe { media.finish_seek(video_pts, self.pending_frames(), target) })
+        // A retained pre-seek picture occupies a slot but cannot arrive
+        // through the channel. Waiting for it can deadlock delayed video.
+        let retained = video_pts.is_none() && previous.is_some();
+        let pending = self.pending_frames() - usize::from(retained);
+        Ok(unsafe { media.finish_seek(video_pts, pending, target) })
     }
 
     pub(crate) fn receive_subtitles(&self, queue: &mut VecDeque<SubtitleCue>) -> Result<()> {
@@ -179,16 +265,6 @@ impl DecodeWorker {
             queue.append(&mut media.subtitle_queue);
         }
         Ok(())
-    }
-
-    pub(crate) fn clear_frames(
-        &self,
-        queue: &mut VecDeque<QueuedVideoFrame>,
-        current: &mut Option<QueuedVideoFrame>,
-    ) {
-        queue.clear();
-        *current = None;
-        while self.frames.try_recv().is_ok() {}
     }
 
     pub(crate) fn clear_subtitles(
@@ -211,7 +287,7 @@ impl Drop for DecodeWorker {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
-        while self.frames.try_recv().is_ok() {}
+        while self.output.try_recv().is_ok() {}
         debug_assert_eq!(self.outstanding_frames.load(Ordering::Acquire), 0);
     }
 }

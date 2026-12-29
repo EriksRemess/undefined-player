@@ -458,6 +458,11 @@ int up_audio_stream_pause(UpAudioStream *stream)
     return SDL_PauseAudioStreamDevice(AUDIO(stream));
 }
 
+int up_audio_stream_paused(UpAudioStream *stream)
+{
+    return SDL_AudioStreamDevicePaused(AUDIO(stream));
+}
+
 int up_audio_stream_set_gain(UpAudioStream *stream, float gain)
 {
     return SDL_SetAudioStreamGain(AUDIO(stream), gain);

@@ -114,5 +114,6 @@ int up_audio_stream_put(UpAudioStream *stream, const void *data, int bytes);
 int up_audio_stream_queued(UpAudioStream *stream);
 int up_audio_stream_resume(UpAudioStream *stream);
 int up_audio_stream_pause(UpAudioStream *stream);
+int up_audio_stream_paused(UpAudioStream *stream);
 int up_audio_stream_set_gain(UpAudioStream *stream, float gain);
 int up_audio_stream_clear(UpAudioStream *stream);

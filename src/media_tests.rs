@@ -147,6 +147,10 @@ fn worker_seek_uses_video_already_sent_to_playback() {
     child("worker-seek-in-transit");
 }
 #[test]
+fn worker_seek_keeps_or_replaces_a_full_queue_in_order() {
+    child("worker-seek-queue");
+}
+#[test]
 fn decoded_frames_preserve_interlacing_and_field_order() {
     child("interlacing");
 }
@@ -206,6 +210,12 @@ fn hls_audio_tracks_can_be_reselected_after_discard() {
 #[test]
 fn deferred_video_keeps_software_fallback() {
     child("deferred-fallback");
+}
+
+#[test]
+fn worker_seek_survives_deferred_decoder_fallback_outside_an_audio_segment() {
+    child("deferred-seek");
+    child("deferred-gap");
 }
 
 #[test]
@@ -569,7 +579,7 @@ fn playback_child() {
                 let mut last_pts = None;
                 while Instant::now() < deadline {
                     worker.check_error().unwrap();
-                    worker.receive_frames(frames);
+                    assert!(worker.receive_frames(frames).is_none());
                     if let Some(mut media) = worker.try_lock().unwrap() {
                         unsafe { media.sync_audio(clock.now(), false) }.unwrap();
                         if let Some(audio_pts) = unsafe { media.active_clock() } {
@@ -682,6 +692,133 @@ fn playback_child() {
                 unsafe { media.finish_seek(Some(pts), frames.len(), 0.25) },
                 Some(0.25)
             );
+            // Only the picture retained for redraw remains. It must neither
+            // set the new timeline nor make the player wait for more video.
+            media
+                .video_queue
+                .push_back(frames.into_iter().next().unwrap());
+            let worker = DecodeWorker::start(media, crate::source::MediaSource::File(path), false);
+            let mut queue = VecDeque::new();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut previous = None;
+            loop {
+                assert!(Instant::now() < deadline);
+                worker.check_error().unwrap();
+                assert!(worker.receive_frames(&mut queue).is_none());
+                if previous.is_none() {
+                    previous = queue.pop_front();
+                }
+                if previous.is_some()
+                    && let Some(anchor) = worker
+                        .seek_anchor(None, previous.as_ref(), &queue, 0.25)
+                        .unwrap()
+                {
+                    assert!((anchor - 0.7).abs() < 0.001);
+                    break;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        "worker-seek-queue" => {
+            let path = fixture.generate(
+                &[
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=s=64x64:r=50:d=4",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=sample_rate=48000:duration=4",
+                    "-map",
+                    "0:v",
+                    "-map",
+                    "1:a",
+                    "-map",
+                    "1:a",
+                    "-c:v",
+                    "ffv1",
+                    "-g",
+                    "1",
+                    "-c:a",
+                    "pcm_s16le",
+                ],
+                "worker-seek.mkv",
+            );
+            let mut media = unsafe { Media::open(&path, None, false) }.unwrap();
+            unsafe { media.fill_initial_queues() }.unwrap();
+            let capacity = media.video_queue_capacity();
+            let worker = DecodeWorker::start(media, crate::source::MediaSource::File(path), false);
+            let mut frames = VecDeque::new();
+            let wait_for = |ready: &mut dyn FnMut() -> bool| {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while !ready() {
+                    worker.check_error().unwrap();
+                    assert!(Instant::now() < deadline, "worker stalled");
+                    thread::sleep(Duration::from_millis(1));
+                }
+            };
+            wait_for(&mut || worker.pending_frames() == capacity);
+            {
+                // Simulate an in-progress demux read. Both pause and seek
+                // submission must work without the decoder lock.
+                let mut busy = worker.lock().unwrap();
+                unsafe { busy.sync_audio(0.0, false) }.unwrap();
+                assert!(busy.audio.as_ref().unwrap().resumed());
+                worker.pause(0.0).unwrap();
+                assert!(!busy.audio.as_ref().unwrap().resumed());
+                unsafe { busy.sync_audio(0.0, false) }.unwrap();
+                assert!(busy.audio.as_ref().unwrap().resumed());
+                worker.request_seek(1e30, Some(1)).unwrap();
+                assert!(!busy.audio.as_ref().unwrap().resumed());
+                assert!(worker.receive_frames(&mut frames).is_none());
+                assert_eq!(frames.len(), capacity);
+            }
+            wait_for(&mut || {
+                worker.receive_frames(&mut frames).is_some_and(|result| {
+                    assert!(matches!(
+                        result,
+                        Err(crate::media::SeekError::Unavailable(_))
+                    ));
+                    true
+                })
+            });
+            assert_eq!(worker.lock().unwrap().selected_audio_track, 0);
+            assert_eq!(frames.len(), capacity);
+            for (index, frame) in frames.iter().enumerate() {
+                assert!((frame.frame.pts - index as f64 / 50.0).abs() < 0.0001);
+            }
+            worker.request_seek(2.0, Some(1)).unwrap();
+            wait_for(&mut || {
+                worker.receive_frames(&mut frames).is_some_and(|result| {
+                    assert_eq!(result.unwrap(), 2.0);
+                    true
+                })
+            });
+            assert!(frames.is_empty());
+            assert_eq!(worker.lock().unwrap().selected_audio_track, 1);
+            wait_for(&mut || {
+                assert!(worker.receive_frames(&mut frames).is_none());
+                !frames.is_empty()
+            });
+            assert_eq!(frames[0].frame.pts, 2.0);
+            // Let the worker publish the new frames before the UI processes
+            // the seek result. Draining the entire channel would lose them.
+            wait_for(&mut || worker.pending_frames() == capacity);
+            assert!(worker.receive_frames(&mut frames).is_none());
+            worker.request_seek(0.0, Some(0)).unwrap();
+            frames.clear();
+            wait_for(&mut || {
+                worker.pending_frames() == capacity
+                    && worker.lock().unwrap().selected_audio_track == 0
+            });
+            assert_eq!(worker.receive_frames(&mut frames).unwrap().unwrap(), 0.0);
+            assert!(frames.is_empty());
+            assert!(worker.receive_frames(&mut frames).is_none());
+            assert_eq!(frames[0].frame.pts, 0.0);
+            frames.clear();
+            worker.request_seek(1.0, None).unwrap();
+            drop(worker);
         }
         "worker-delayed-audio-seek" => {
             let path = fixture.generate(
@@ -711,8 +848,8 @@ fn playback_child() {
             let deadline = Instant::now() + Duration::from_secs(2);
             while Instant::now() < deadline {
                 worker.check_error().unwrap();
-                worker.receive_frames(&mut frames);
-                anchor = worker.seek_anchor(None, &frames, 0.5).unwrap();
+                assert!(worker.receive_frames(&mut frames).is_none());
+                anchor = worker.seek_anchor(None, None, &frames, 0.5).unwrap();
                 if anchor.is_some() {
                     break;
                 }
@@ -927,12 +1064,14 @@ fn playback_child() {
                 while frames.len() < 2 {
                     assert!(Instant::now() < deadline);
                     worker.check_error().unwrap();
-                    worker.receive_frames(&mut frames);
+                    assert!(worker.receive_frames(&mut frames).is_none());
                     thread::sleep(Duration::from_millis(1));
                 }
                 let current = frames.pop_front().unwrap();
                 let anchor = loop {
-                    if let Some(anchor) = worker.seek_anchor(Some(&current), &frames, 0.70).unwrap()
+                    if let Some(anchor) = worker
+                        .seek_anchor(Some(&current), None, &frames, 0.70)
+                        .unwrap()
                     {
                         break anchor;
                     }
@@ -1111,7 +1250,7 @@ fn playback_child() {
             let control = AudioControl::default();
             let mut audio = unsafe { AudioOutput::create(control.clone()) }.unwrap();
             unsafe { audio.set_paused(false) }.unwrap();
-            assert!(audio.resumed);
+            assert!(audio.resumed());
             unsafe extern "C" {
                 fn SDL_GetAudioStreamGain(stream: *mut ffi::UpAudioStream) -> f32;
             }
@@ -1130,12 +1269,12 @@ fn playback_child() {
             assert_eq!(gain(&audio), 0.0);
             let replacement = unsafe { AudioOutput::create(control.clone()) }.unwrap();
             assert_eq!(gain(&replacement), 0.0);
-            assert!(audio.resumed, "muting must not pause or stall audio");
+            assert!(audio.resumed(), "muting must not pause or stall audio");
             volume.toggle();
             control.set_volume(volume).unwrap();
             assert_eq!(gain(&audio), 0.35);
             assert_eq!(gain(&replacement), 0.35);
-            assert!(audio.resumed);
+            assert!(audio.resumed());
         }
         "hls-audio-selection" => {
             fixture.generate(
@@ -1726,7 +1865,7 @@ fn playback_child() {
                 }
                 unsafe { media.fill_initial_queues() }.unwrap();
                 assert!(unsafe { media.audio_full() });
-                assert!(!media.audio.as_ref().unwrap().resumed);
+                assert!(!media.audio.as_ref().unwrap().resumed());
                 let expected = if target == 0.0 { 0.0 } else { 0.04 };
                 assert_eq!(
                     media.video_queue.front().map(|frame| frame.pts),
@@ -1778,11 +1917,11 @@ fn playback_child() {
                         let start = audio.first_pts.unwrap();
                         unsafe { media.sync_audio(start - 0.5, false) }.unwrap();
                         assert!(
-                            !media.audio.as_ref().unwrap().resumed,
+                            !media.audio.as_ref().unwrap().resumed(),
                             "future segment played early"
                         );
                         unsafe { media.sync_audio(start, false) }.unwrap();
-                        assert!(media.audio.as_ref().unwrap().resumed);
+                        assert!(media.audio.as_ref().unwrap().resumed());
                         unsafe { media.sync_audio(start, true) }.unwrap();
                     }
                     unsafe { ffi::up_audio_stream_clear(media.audio.as_ref().unwrap().stream) };
@@ -1975,6 +2114,65 @@ fn playback_child() {
                 "converted frames: {samples}"
             );
         }
+        "deferred-seek" | "deferred-gap" => {
+            let gap = case == "deferred-gap";
+            let path = fixture.generate(
+                &[
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    if gap {
+                        "sine=sample_rate=48000:duration=3"
+                    } else {
+                        "sine=sample_rate=48000:duration=1.5"
+                    },
+                    "-itsoffset",
+                    "3",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=64x64:rate=25:duration=5",
+                    "-af",
+                    "asetpts='PTS+if(gte(T,1.5),4.5/TB,0)'",
+                    "-c:v",
+                    "mpeg4",
+                    "-c:a",
+                    "pcm_s16le",
+                ],
+                "deferred-seek.mkv",
+            );
+            let mut media = unsafe { Media::open(&path, None, false) }.unwrap();
+            unsafe { media.fill_initial_queues() }.unwrap();
+            assert!(media.video_queue.is_empty());
+            media.video.uses_hardware = true;
+            let worker = DecodeWorker::start(media, crate::source::MediaSource::File(path), false);
+            worker.request_seek(5.0, None).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut frames = VecDeque::new();
+            let mut accepted = false;
+            while frames.is_empty() {
+                assert!(Instant::now() < deadline, "fallback stalled after seek");
+                worker.check_error().unwrap();
+                if let Some(result) = worker.receive_frames(&mut frames) {
+                    assert_eq!(result.unwrap(), 5.0);
+                    accepted = true;
+                }
+                if accepted && !gap {
+                    let media = worker.lock().unwrap();
+                    assert!(
+                        unsafe { media.audio_clock() }.is_none(),
+                        "replayed old audio"
+                    );
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert!(accepted);
+            assert!(
+                (frames[0].frame.pts - 5.0).abs() < 0.001,
+                "unexpected fallback time {}",
+                frames[0].frame.pts
+            );
+        }
         "audio-tail" | "delayed-video" | "deferred-fallback" => {
             let mut args = vec!["-f", "lavfi", "-i", "sine=sample_rate=48000:duration=8"];
             if case != "audio-tail" {
@@ -2034,7 +2232,7 @@ fn playback_child() {
                 let deadline = Instant::now() + Duration::from_secs(3);
                 while Instant::now() < deadline {
                     worker.check_error().unwrap();
-                    worker.receive_frames(&mut frames);
+                    assert!(worker.receive_frames(&mut frames).is_none());
                     frames.clear();
                     {
                         let media = worker.lock().unwrap();
@@ -2137,7 +2335,7 @@ fn playback_child() {
             // Its timestamp must still keep it silent until 3 seconds.
             assert!(unsafe { media.audio_clock() }.is_none_or(|pts| (pts - 3.0).abs() < 0.001));
             unsafe { media.sync_audio(anchor, false) }.unwrap();
-            assert!(!media.audio.as_ref().unwrap().resumed);
+            assert!(!media.audio.as_ref().unwrap().resumed());
             // Advance video until the delayed audio is demuxed.
             for step in 0..150 {
                 let now = anchor + f64::from(step) / 50.0;
@@ -2147,17 +2345,17 @@ fn playback_child() {
                 unsafe { media.fill_queues() }.unwrap();
                 unsafe { media.sync_audio(now, true) }.unwrap();
                 assert!(
-                    !media.audio.as_ref().unwrap().resumed,
+                    !media.audio.as_ref().unwrap().resumed(),
                     "paused seek must stay silent"
                 );
                 unsafe { media.sync_audio(now, false) }.unwrap();
                 if now < 3.0 {
-                    assert!(!media.audio.as_ref().unwrap().resumed);
+                    assert!(!media.audio.as_ref().unwrap().resumed());
                 }
             }
             let audio = media.audio.as_ref().unwrap();
             assert!((audio.first_pts.unwrap() - 3.0).abs() < 0.001);
-            assert!(audio.resumed);
+            assert!(audio.resumed());
         }
         _ => panic!("unknown regression case"),
     }

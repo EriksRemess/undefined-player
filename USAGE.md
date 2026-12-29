@@ -38,6 +38,10 @@ rate, then bitrate; quality stays fixed during playback. HTTP servers need
 byte-range support for reliable seeking. If a source rejects a seek, the player
 shows **SEEK UNAVAILABLE** and keeps the current playback position.
 
+You can pause, change the volume or open another video while a seek is in
+progress. Repeated jumps count from your last requested position. If you also
+switch audio tracks, the player applies your latest choice at that position.
+
 Add `--debug` for decoder/platform diagnostics or `--perf` for playback statistics.
 
 ## Keyboard shortcuts

@@ -30,8 +30,8 @@ struct AudioControlState {
     volume: Volume,
 }
 
-// SAFETY: stream lifetime is serialized by the mutex, and SDL documents stream gain
-// changes as safe from any thread while audio data is being consumed.
+// SAFETY: stream lifetime is serialized by the mutex. SDL allows gain and
+// pause changes from any thread while audio data is being consumed.
 unsafe impl Send for AudioControlState {}
 
 impl AudioControl {
@@ -64,6 +64,15 @@ impl AudioControl {
         state.streams.retain(|candidate| *candidate != stream);
     }
 
+    pub(crate) fn pause(&self) -> Result<()> {
+        for &stream in &self.lock()?.streams {
+            if unsafe { ffi::up_audio_stream_pause(stream) } == 0 {
+                return Err(format!("could not pause audio: {}", sdl_error()));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn set_volume(&self, volume: Volume) -> Result<()> {
         let mut state = self.lock()?;
         if state.volume == volume {
@@ -83,8 +92,8 @@ impl AudioControl {
 ///
 /// # Native resource invariants
 /// `stream` must remain the live stream created by this output; aliases must not
-/// destroy it or mutate its queue. SDL must outlive the output. AudioControl gain
-/// changes are synchronized separately and may run concurrently.
+/// destroy it or mutate its queue. SDL must outlive the output. AudioControl
+/// gain and pause changes are synchronized separately and may run concurrently.
 pub(crate) struct AudioOutput {
     pub(crate) stream: *mut ffi::UpAudioStream,
     converter: *mut ffi::UpAvAudioConverter,
@@ -94,7 +103,6 @@ pub(crate) struct AudioOutput {
     next_input_pts: Option<f64>,
     next_output_pts: f64,
     pub(crate) pending: VecDeque<AudioChunk>,
-    pub(crate) resumed: bool,
     pub(crate) underruns: u64,
     starved: bool,
     control: AudioControl,
@@ -122,7 +130,6 @@ impl AudioOutput {
             next_input_pts: None,
             next_output_pts: 0.0,
             pending: VecDeque::new(),
-            resumed: false,
             underruns: 0,
             starved: false,
             control,
@@ -280,7 +287,7 @@ impl AudioOutput {
     /// Preserve the native resource invariants documented on [`AudioOutput`].
     pub(crate) unsafe fn pump(&mut self) -> Result<()> {
         self.starved |=
-            self.resumed && self.submitted_frames > 0 && unsafe { self.queued_bytes() } == 0;
+            self.resumed() && self.submitted_frames > 0 && unsafe { self.queued_bytes() } == 0;
         while let Some(chunk) = self.pending.front() {
             let pts =
                 chunk.pts + (chunk.offset / AUDIO_CHANNELS as usize) as f64 / AUDIO_RATE as f64;
@@ -299,6 +306,7 @@ impl AudioOutput {
                 self.segment_frames = 0;
             }
             let available = (AUDIO_QUEUE_MAX_BYTES - queued).max(0) as usize / size_of::<f32>();
+            let underrun = self.starved && self.resumed();
             let chunk = self
                 .pending
                 .front_mut()
@@ -309,7 +317,7 @@ impl AudioOutput {
             }
             // Count starvation only when more samples arrive after the gap.
             // A queue emptying normally at EOF is not an underrun.
-            if self.starved && self.resumed {
+            if underrun {
                 self.underruns += 1;
                 self.starved = false;
             }
@@ -343,7 +351,7 @@ impl AudioOutput {
     /// # Safety
     /// Preserve the native resource invariants documented on [`AudioOutput`].
     pub(crate) unsafe fn active_clock(&self) -> Option<f64> {
-        if self.resumed && unsafe { self.queued_bytes() } > 0 {
+        if self.resumed() && unsafe { self.queued_bytes() } > 0 {
             unsafe { self.clock() }
         } else {
             None
@@ -364,10 +372,17 @@ impl AudioOutput {
         Some(base + (self.segment_frames - queued_frames) as f64 / AUDIO_RATE as f64)
     }
 
+    pub(crate) fn resumed(&self) -> bool {
+        unsafe { ffi::up_audio_stream_paused(self.stream) == 0 }
+    }
+
     /// # Safety
     /// Preserve the native resource invariants documented on [`AudioOutput`].
     pub(crate) unsafe fn set_paused(&mut self, paused: bool) -> Result<()> {
-        if self.resumed == !paused {
+        if paused {
+            self.starved = false;
+        }
+        if self.resumed() == !paused {
             return Ok(());
         }
         let ok = if paused {
@@ -380,10 +395,6 @@ impl AudioOutput {
                 "could not change audio pause state: {}",
                 sdl_error()
             ));
-        }
-        self.resumed = !paused;
-        if paused {
-            self.starved = false;
         }
         Ok(())
     }
