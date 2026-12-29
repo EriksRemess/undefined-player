@@ -136,9 +136,11 @@ void up_native_playback_overlay(UpNativePlayback *playback, int visible)
     [CATransaction commit];
 }
 
-void up_native_playback_mute(UpNativePlayback *playback, int muted)
+void up_native_playback_volume(UpNativePlayback *playback, float gain)
 {
-    ((__bridge UpNativePlayerState *)playback->state).player.muted = muted != 0;
+    AVPlayer *player = ((__bridge UpNativePlayerState *)playback->state).player;
+    player.volume = gain;
+    player.muted = gain == 0.0f;
 }
 
 void up_native_playback_seek(UpNativePlayback *playback, double seconds)

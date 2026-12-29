@@ -1,7 +1,7 @@
 # undefined-player
 
 A minimal video player for Linux/Wayland and macOS, with hardware decoding,
-HDR, embedded subtitles, and keyboard controls.
+HDR, embedded and external subtitles, and keyboard controls.
 
 ## Installation
 
@@ -46,9 +46,13 @@ onto the window. During playback, **Ctrl+O** opens another file and **Ctrl+V**
 plays a link from the clipboard. On macOS use **Command+O** and **Command+V**.
 Press **Esc** to cancel a pending open.
 
-**Space** pauses, **F** toggles fullscreen, **Left/Right** seeks, **S** toggles
-subtitles, and **Q** quits. **Ctrl+Shift+P** opens the command palette;
-**Command+Shift+P** also works on macOS.
+**Space** pauses, **F** toggles fullscreen, **Left/Right** seeks, and **Q**
+quits. Use **Up/Down** or scroll to adjust volume. **Shift+A** chooses audio
+and **Shift+J** chooses subtitles. Drop a subtitle file onto a playing video
+or use **Shift+S** to load it. **S** shows or hides subtitles.
+
+**Ctrl+Shift+P** opens the command palette. **Command+Shift+P** also works
+on macOS.
 
 The command-line player accepts a local file or HTTP(S) URL:
 

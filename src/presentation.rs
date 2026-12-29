@@ -78,15 +78,16 @@ pub(crate) fn track_status_text(
     label: &TrackLabel,
 ) -> CString {
     let mut status = format!("{kind}: {} / {count}", selected + 1);
-    if let Some(language) = label.language.as_deref() {
+    for detail in [
+        label.language.as_deref(),
+        label.title.as_deref(),
+        Some(&label.codec),
+    ]
+    .into_iter()
+    .flatten()
+    {
         status.push_str(" - ");
-        status.push_str(&language.to_uppercase());
-        if let Some(title) = label.title.as_deref() {
-            status.push_str(" - ");
-            status.push_str(&title.to_uppercase());
-        }
-        status.push_str(" - ");
-        status.push_str(&label.codec);
+        status.push_str(&detail.to_uppercase());
     }
     CString::new(status).expect("track status has no NUL bytes")
 }

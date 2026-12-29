@@ -178,7 +178,7 @@ Do not redistribute builds using FFmpeg’s `--enable-nonfree` configuration.
 | Playback and timing | `playback.rs`, `clock.rs`, `presentation.rs` |
 | Command search and argument steps | `palette.rs` |
 | Demux, decode, buffering | `media.rs`, `decoder.rs`, `worker.rs`, `read_ahead.rs` |
-| Audio and subtitles | `audio.rs`, `subtitles.rs` |
+| Audio and subtitles | `audio.rs`, `volume.rs`, `subtitles.rs`, `external.rs` |
 | Window, controls, overlays | `window.rs`, `geometry.rs`, `overlay.rs`, `pixel_font.rs` |
 | Video analysis and geometry | `autocrop.rs`, `deinterlace.rs`, `luma.rs`, `zoom.rs` |
 | Settings and resume | `config.rs`, `resume.rs` |
@@ -224,6 +224,16 @@ the old decoder, audio, desktop controls and resume state before starting
 the next session. AVFoundation candidates defer initial buffering until the
 main thread tries native playback. The app joins the opener before releasing
 the renderer’s shared hardware device and shutting down SDL.
+
+Volume belongs to the window. The audio control applies the current gain to
+each new SDL stream, including streams created during decoder fallback.
+AVFoundation uses the same gain on the main thread.
+
+External subtitle files are read in the background. FFmpeg receives a bounded
+byte slice and a specific subtitle demuxer. The subtitle timeline uses time
+relative to the video start, independent of the embedded packet queues.
+Backward seeks use the latest cue end through each index to find overlapping
+lines that are still visible.
 
 ### Buffering and synchronization
 

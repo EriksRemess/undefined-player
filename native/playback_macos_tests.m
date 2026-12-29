@@ -22,9 +22,10 @@ static void playback_controls(SDL_Renderer *renderer, const char *path)
     UpNativePlayerState *state = (__bridge UpNativePlayerState *)playback->state;
     pump_until(^BOOL { return up_native_playback_status(playback) != 0; });
     assert(up_native_playback_status(playback) == 1);
-    up_native_playback_mute(playback, 1);
+    up_native_playback_volume(playback, 0.0f);
     assert(state.player.muted);
-    up_native_playback_mute(playback, 0);
+    up_native_playback_volume(playback, 0.35f);
+    assert(fabsf(state.player.volume - 0.35f) < 0.001f);
     assert(!state.player.muted);
     up_native_playback_pause(playback, 0);
     pump_until(^BOOL { return up_native_playback_time(playback) > 0.15; });

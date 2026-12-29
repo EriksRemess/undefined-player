@@ -22,6 +22,9 @@ enum UpEventType {
     UP_EVENT_TEXT_INPUT,
     UP_EVENT_DROP_FILE,
     UP_EVENT_DROP_TEXT,
+    UP_EVENT_MOUSE_WHEEL,
+    UP_EVENT_DROP_BEGIN,
+    UP_EVENT_DROP_COMPLETE,
 };
 
 enum UpKey {
@@ -84,7 +87,7 @@ void up_platform_wait(int milliseconds);
 int up_platform_stop_process_group(uint32_t leader);
 char *up_clipboard_text(void);
 void up_clipboard_free(char *text);
-void up_window_choose_file(UpWindow *window, void (*callback)(void *, const char *const *, int), void *data);
+void up_window_choose_file(UpWindow *window, void (*callback)(void *, const char *const *, int), void *data, int subtitles);
 void up_window_set_title(UpWindow *window, const char *title);
 void up_window_set_launcher(UpWindow *window, int active);
 int up_platform_poll_event(UpEvent *event);

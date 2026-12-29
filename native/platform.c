@@ -209,9 +209,12 @@ int up_platform_stop_process_group(uint32_t leader)
 char *up_clipboard_text(void) { return SDL_GetClipboardText(); }
 void up_clipboard_free(char *text) { SDL_free(text); }
 
-void up_window_choose_file(UpWindow *window, SDL_DialogFileCallback callback, void *data)
+void up_window_choose_file(UpWindow *window, SDL_DialogFileCallback callback, void *data,
+                           int subtitles)
 {
-    SDL_ShowOpenFileDialog(callback, data, WINDOW(window), NULL, 0, NULL, false);
+    static const SDL_DialogFileFilter filter = {"Subtitles", "srt;vtt;ass;ssa"};
+    SDL_ShowOpenFileDialog(callback, data, WINDOW(window), subtitles ? &filter : NULL,
+                           subtitles ? 1 : 0, NULL, false);
 }
 
 void up_window_set_title(UpWindow *window, const char *title)
@@ -254,6 +257,10 @@ int up_platform_poll_event(UpEvent *event)
     case SDL_EVENT_WINDOW_FOCUS_LOST:
         event->type = UP_EVENT_WINDOW_FOCUS_LOST;
         break;
+    case SDL_EVENT_MOUSE_WHEEL:
+        event->type = UP_EVENT_MOUSE_WHEEL;
+        event->y = native.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -native.wheel.y : native.wheel.y;
+        break;
     case SDL_EVENT_MOUSE_MOTION:
         event->type = UP_EVENT_MOUSE_MOTION;
         event->x = native.motion.x;
@@ -280,6 +287,12 @@ int up_platform_poll_event(UpEvent *event)
 #ifdef __APPLE__
         if (native.key.mod & SDL_KMOD_GUI) event->modifiers |= UP_MOD_CTRL;
 #endif
+        break;
+    case SDL_EVENT_DROP_BEGIN:
+        event->type = UP_EVENT_DROP_BEGIN;
+        break;
+    case SDL_EVENT_DROP_COMPLETE:
+        event->type = UP_EVENT_DROP_COMPLETE;
         break;
     case SDL_EVENT_DROP_FILE:
 #ifdef __APPLE__

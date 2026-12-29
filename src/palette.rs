@@ -1,6 +1,83 @@
 //! Command search, argument steps, and palette text layout.
+use crate::metadata::TrackLabel;
 use crate::window::{Action, action_shortcut};
 use std::ffi::CString;
+
+#[derive(Default)]
+pub(crate) struct Tracks {
+    pub(crate) audio: Vec<TrackLabel>,
+    pub(crate) subtitles: Vec<TrackLabel>,
+    pub(crate) audio_index: usize,
+    pub(crate) subtitle_index: usize,
+    pub(crate) subtitles_visible: bool,
+}
+
+impl Tracks {
+    pub(crate) fn subtitle_status(&self) -> CString {
+        crate::presentation::subtitle_status_text(
+            self.subtitles_visible,
+            self.subtitle_index,
+            self.subtitles.len(),
+            &self.subtitles[self.subtitle_index],
+        )
+    }
+
+    fn choices(&self, audio: bool, filter: &str) -> Vec<PaletteRow> {
+        let mut rows = Vec::new();
+        if !audio && !self.subtitles.is_empty() && "off".starts_with(filter) {
+            rows.push(PaletteRow {
+                command: PaletteCommand::SubtitleTrack(None),
+                label: "Off".into(),
+                shortcut: if self.subtitles_visible {
+                    "ENTER"
+                } else {
+                    "ACTIVE"
+                },
+            });
+        }
+        let tracks = if audio { &self.audio } else { &self.subtitles };
+        for (index, track) in tracks.iter().enumerate() {
+            let number = (index + 1).to_string();
+            let mut label = number.clone();
+            for detail in [
+                track.language.as_deref(),
+                track.title.as_deref(),
+                Some(track.codec.as_str()),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                label.push_str(" - ");
+                label.push_str(detail);
+            }
+            let matches = if !filter.is_empty() && filter.bytes().all(|b| b.is_ascii_digit()) {
+                filter == number
+            } else {
+                label.to_lowercase().contains(filter)
+            };
+            if !matches {
+                continue;
+            }
+            let (command, active) = if audio {
+                (PaletteCommand::AudioTrack(index), index == self.audio_index)
+            } else {
+                (
+                    PaletteCommand::SubtitleTrack(Some(index)),
+                    self.subtitles_visible && index == self.subtitle_index,
+                )
+            };
+            rows.push(PaletteRow {
+                command,
+                label: label.chars().take(62).collect(),
+                shortcut: if active { "ACTIVE" } else { "ENTER" },
+            });
+        }
+        if !audio && (filter.is_empty() || "load".starts_with(filter)) {
+            rows.push(PaletteRow::load_subtitles());
+        }
+        rows
+    }
+}
 
 pub(crate) struct Palette {
     pub(crate) open: bool,
@@ -21,6 +98,10 @@ pub(crate) enum PaletteCommand {
     Input(&'static str),
     CornerRadius(u16),
     AudioLanguage(String),
+    AudioTrack(usize),
+    SubtitleTrack(Option<usize>),
+    Volume(u8),
+    LoadSubtitles,
 }
 
 pub(crate) struct PaletteRow {
@@ -30,6 +111,14 @@ pub(crate) struct PaletteRow {
 }
 
 impl PaletteRow {
+    fn load_subtitles() -> Self {
+        Self {
+            command: PaletteCommand::LoadSubtitles,
+            label: "Load subtitle file...".into(),
+            shortcut: "SHIFT+S",
+        }
+    }
+
     fn input(prefix: &'static str, label: &str) -> Self {
         Self {
             command: PaletteCommand::Input(prefix),
@@ -143,7 +232,7 @@ impl Palette {
         Some((seconds, format!("Jump {token}")))
     }
 
-    fn all_rows(audio: bool, subtitles: bool) -> Vec<PaletteRow> {
+    fn all_rows(tracks: &Tracks) -> Vec<PaletteRow> {
         let mut rows = vec![
             (Action::TogglePause, "Play / Pause"),
             (Action::Open(crate::app::OpenAction::File), "Open file..."),
@@ -174,14 +263,28 @@ impl Palette {
             "language ",
             "Preferred audio language...",
         ));
-        if audio {
+        rows.push(PaletteRow::input("volume ", "Set volume..."));
+        if !tracks.audio.is_empty() {
+            rows.push(PaletteRow {
+                command: PaletteCommand::Input("audio "),
+                label: "Choose audio track...".into(),
+                shortcut: "SHIFT+A",
+            });
+        }
+        if tracks.audio.len() > 1 {
             rows.push(PaletteRow {
                 command: PaletteCommand::Action(Action::CycleAudio),
                 label: "Next audio track".into(),
                 shortcut: "A",
             });
         }
-        if subtitles {
+        rows.push(PaletteRow::load_subtitles());
+        if !tracks.subtitles.is_empty() {
+            rows.push(PaletteRow {
+                command: PaletteCommand::Input("subtitles "),
+                label: "Choose subtitle track...".into(),
+                shortcut: "SHIFT+J",
+            });
             rows.push(PaletteRow {
                 command: PaletteCommand::Action(Action::ToggleSubtitles),
                 label: "Toggle subtitles".into(),
@@ -218,8 +321,39 @@ impl Palette {
         }
     }
 
-    pub(crate) fn rows(&self, audio: bool, subtitles: bool) -> Vec<PaletteRow> {
+    pub(crate) fn rows(&self, tracks: &Tracks) -> Vec<PaletteRow> {
         let query = self.query_words();
+        let (command, argument) = query.split_once(' ').unwrap_or((&query, ""));
+        match command {
+            "audio" | "subtitles" | "subtitle" => {
+                let choices = tracks.choices(command == "audio", argument);
+                if argument.is_empty() || !choices.is_empty() {
+                    return choices;
+                }
+            }
+            "volume" => {
+                let levels = if argument.is_empty() {
+                    vec![25, 50, 75, 100, 0]
+                } else {
+                    argument
+                        .trim_suffix('%')
+                        .parse::<u8>()
+                        .ok()
+                        .filter(|level| *level <= 100)
+                        .into_iter()
+                        .collect()
+                };
+                return levels
+                    .into_iter()
+                    .map(|level| PaletteRow {
+                        command: PaletteCommand::Volume(level),
+                        label: format!("{level}%"),
+                        shortcut: "ENTER",
+                    })
+                    .collect();
+            }
+            _ => {}
+        }
         if query == "language" {
             return vec![
                 PaletteRow {
@@ -334,20 +468,20 @@ impl Palette {
                 .map(|(prefix, label)| PaletteRow::input(prefix, label))
                 .collect();
         }
-        Self::all_rows(audio, subtitles)
+        Self::all_rows(tracks)
             .into_iter()
             .filter(|row| row.label.to_lowercase().contains(&query))
             .collect()
     }
 
-    fn selected_action(&self, audio: bool, subtitles: bool) -> Option<PaletteCommand> {
-        let rows = self.rows(audio, subtitles);
+    fn selected_action(&self, tracks: &Tracks) -> Option<PaletteCommand> {
+        let rows = self.rows(tracks);
         rows.get(self.selected.min(rows.len().saturating_sub(1)))
             .map(|row| row.command.clone())
     }
 
-    pub(crate) fn activate(&mut self, audio: bool, subtitles: bool) -> Option<PaletteCommand> {
-        match self.selected_action(audio, subtitles)? {
+    pub(crate) fn activate(&mut self, tracks: &Tracks) -> Option<PaletteCommand> {
+        match self.selected_action(tracks)? {
             PaletteCommand::Input(prefix) => {
                 self.query = prefix.into();
                 self.selected = 0;
@@ -357,16 +491,25 @@ impl Palette {
         }
     }
 
-    pub(crate) fn display(&mut self, audio: bool, subtitles: bool) -> CString {
-        let rows = self.rows(audio, subtitles);
-        let stable_width = Self::all_rows(audio, subtitles)
+    pub(crate) fn display(&mut self, tracks: &Tracks) -> CString {
+        let rows = self.rows(tracks);
+        let stable_width = Self::all_rows(tracks)
             .iter()
             .map(|row| row.label.chars().count() + row.shortcut.len() + 6)
             .max()
             .unwrap_or(0);
         let query = self.query_words();
         let command = query.split_whitespace().next().unwrap_or("");
-        let hint = if command == "language" {
+        let hint = if command == "volume" {
+            Some("ENTER A PERCENTAGE FROM 0 TO 100")
+        } else if rows.iter().any(|row| {
+            matches!(
+                row.command,
+                PaletteCommand::AudioTrack(_) | PaletteCommand::SubtitleTrack(_)
+            )
+        }) {
+            Some("CHOOSE BY NUMBER, LANGUAGE OR NAME")
+        } else if command == "language" {
             Some("LANGUAGE CODE: en_US, eng, pt-BR, OR auto")
         } else if query == "corners" {
             Some("CHOOSE OFF, 15 PX, OR A CUSTOM RADIUS")
@@ -416,6 +559,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn track_filters_do_not_hide_existing_palette_commands() {
+        let tracks = Tracks::default();
+        let mut palette = Palette::new();
+        palette.query = "audio language".into();
+        assert_eq!(
+            palette.selected_action(&tracks),
+            Some(PaletteCommand::Input("language "))
+        );
+    }
+
+    #[test]
+    fn track_search_keeps_source_indices_and_supports_off() {
+        let label = |title: &str| TrackLabel {
+            codec: "AAC".into(),
+            language: Some("lav".into()),
+            title: Some(title.into()),
+        };
+        let tracks = Tracks {
+            audio: vec![label("Main"), label("Commentary")],
+            subtitles: vec![label("Captions"), label("Signs")],
+            ..Default::default()
+        };
+        let mut palette = Palette::new();
+        for (query, expected) in [
+            ("audio commentary", Some(PaletteCommand::AudioTrack(1))),
+            ("audio 1", Some(PaletteCommand::AudioTrack(0))),
+            ("audio 0", None),
+            ("subtitles off", Some(PaletteCommand::SubtitleTrack(None))),
+            (
+                "subtitles signs",
+                Some(PaletteCommand::SubtitleTrack(Some(1))),
+            ),
+            ("subtitles 3", None),
+            ("volume 37%", Some(PaletteCommand::Volume(37))),
+            ("volume 0", Some(PaletteCommand::Volume(0))),
+            ("volume 101", None),
+            ("volume -2", None),
+        ] {
+            palette.query = query.into();
+            assert_eq!(palette.activate(&tracks), expected, "{query}");
+        }
+        palette.query = "audio lav".into();
+        assert_eq!(palette.rows(&tracks).len(), 2);
+    }
+
+    #[test]
     fn typed_commands_keep_their_arguments_and_ignore_display_normalization() {
         for (query, expected) in [
             ("seek forward 1", PaletteSeek::Relative(1.0)),
@@ -431,15 +620,15 @@ mod tests {
         ] {
             let mut palette = Palette::new();
             palette.query = query.into();
-            assert_eq!(palette.rows(true, true).len(), 1, "{query}");
+            assert_eq!(palette.rows(&Tracks::default()).len(), 1, "{query}");
             assert_eq!(
-                palette.selected_action(true, true),
+                palette.selected_action(&Tracks::default()),
                 Some(PaletteCommand::Seek(expected)),
                 "{query}"
             );
             assert!(
                 !palette
-                    .display(true, true)
+                    .display(&Tracks::default())
                     .to_string_lossy()
                     .contains("NO MATCHES"),
                 "{query}"
@@ -465,7 +654,10 @@ mod tests {
         ] {
             let mut palette = Palette::new();
             palette.query = query.into();
-            assert!(palette.selected_action(true, true).is_none(), "{query}");
+            assert!(
+                palette.selected_action(&Tracks::default()).is_none(),
+                "{query}"
+            );
         }
     }
 
@@ -475,18 +667,18 @@ mod tests {
         palette.query = "seek".into();
         assert_eq!(
             palette
-                .rows(true, true)
+                .rows(&Tracks::default())
                 .iter()
                 .map(|row| row.label.as_str())
                 .collect::<Vec<_>>(),
             ["Forward", "Backward"]
         );
         palette.selected = 1;
-        assert_eq!(palette.activate(true, true), None);
+        assert_eq!(palette.activate(&Tracks::default()), None);
         assert_eq!(palette.query, "seek backward ");
         assert_eq!(
             palette
-                .rows(true, true)
+                .rows(&Tracks::default())
                 .iter()
                 .map(|row| row.label.as_str())
                 .collect::<Vec<_>>(),
@@ -494,23 +686,23 @@ mod tests {
         );
         palette.selected = 1;
         assert_eq!(
-            palette.activate(true, true),
+            palette.activate(&Tracks::default()),
             Some(PaletteCommand::Seek(PaletteSeek::Relative(-30.0)))
         );
         palette.query = "seek forward 2.5".into();
         palette.selected = 0;
         assert_eq!(
-            palette.activate(true, true),
+            palette.activate(&Tracks::default()),
             Some(PaletteCommand::Seek(PaletteSeek::Relative(2.5)))
         );
 
         palette.query = "jum".into();
-        assert_eq!(palette.activate(true, true), None);
+        assert_eq!(palette.activate(&Tracks::default()), None);
         assert_eq!(palette.query, "jump ");
-        assert_eq!(palette.activate(true, true), None);
+        assert_eq!(palette.activate(&Tracks::default()), None);
         palette.query.push_str("2:30");
         assert_eq!(
-            palette.activate(true, true),
+            palette.activate(&Tracks::default()),
             Some(PaletteCommand::Seek(PaletteSeek::Absolute(150.0)))
         );
     }
@@ -518,13 +710,13 @@ mod tests {
     #[test]
     fn navigating_keeps_width_and_selection_consistent() {
         let mut palette = Palette::new();
-        let rows = palette.rows(true, true);
+        let rows = palette.rows(&Tracks::default());
         let mut widths = Vec::new();
         for selected in 0..rows.len() {
             palette.selected = selected;
             widths.push(
                 palette
-                    .display(true, true)
+                    .display(&Tracks::default())
                     .to_string_lossy()
                     .lines()
                     .map(|line| line.chars().count())
@@ -534,8 +726,8 @@ mod tests {
         }
         assert!(widths.iter().all(|width| *width == widths[0]));
         palette.selected = rows.len();
-        let before = palette.selected_action(true, true);
-        palette.display(true, true);
-        assert_eq!(before, palette.selected_action(true, true));
+        let before = palette.selected_action(&Tracks::default());
+        palette.display(&Tracks::default());
+        assert_eq!(before, palette.selected_action(&Tracks::default()));
     }
 }

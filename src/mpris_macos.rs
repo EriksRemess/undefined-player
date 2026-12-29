@@ -74,7 +74,7 @@ impl Mpris {
             )
         };
     }
-    pub(crate) fn options(&self, _muted: bool, _looping: bool) {}
+    pub(crate) fn options(&self, _volume: u8, _looping: bool) {}
     pub(crate) fn seeked(&self, position_us: i64) {
         // The next update publishes the actual pause/play state as well.
         // Force the elapsed timestamp without temporarily resuming playback.

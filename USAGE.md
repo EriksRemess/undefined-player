@@ -16,8 +16,8 @@ The player only reads the clipboard when you request a paste.
 
 The current video keeps playing while the next source opens. **Esc** cancels
 the pending open. If opening fails, you can try another file or link without
-losing your place. The latest request wins. The window, fullscreen state and
-mute setting carry over to the next video.
+losing your place. The latest request wins. The window, fullscreen state,
+volume and mute settings carry over to the next video.
 
 From the command line:
 
@@ -50,11 +50,15 @@ Add `--debug` for decoder/platform diagnostics or `--perf` for playback statisti
 | Space | Pause/resume |
 | F | Fullscreen |
 | Left / Right | Seek −10 / +10 seconds |
+| Up / Down or scroll | Raise or lower volume |
 | , / . | Previous/next chapter |
 | A | Next audio track |
-| M | Mute |
+| Shift+A | Choose an audio track |
+| M | Mute or restore the last audible level |
 | S | Show/hide subtitles |
+| Shift+S | Load a subtitle file |
 | J | Next subtitle track |
+| Shift+J | Choose a subtitle track or turn subtitles off |
 | C | Automatic crop |
 | Z | Zoom to fill |
 | D | Deinterlacing: Auto, On, Off |
@@ -82,7 +86,17 @@ jump 2:03
 jump 1:02:03
 ```
 
-The palette also contains [saved preferences](CONFIGURATION.md).
+Type `audio` or `subtitles` to see the tracks. Filter by language, name or
+track number. For example, `audio commentary` finds a commentary track by
+title and `subtitles 2` selects the second subtitle track. Selecting an audio
+track here leaves your [saved language preference](CONFIGURATION.md) intact.
+
+## Volume
+
+The player starts at 100%. Up and Down adjust the volume by five percentage
+points. Type `volume 37` in the palette to set an exact percentage from 0 to
+100. **M** restores the last audible level even after setting volume to zero.
+On Linux, desktop media controls can also read and change the player volume.
 
 ## Window and timeline
 
@@ -145,8 +159,16 @@ Some dimensions within that limit are also unsupported by Apple’s runtime.
 
 ## Subtitles
 
-Subtitles start hidden. **S** shows the preselected embedded track; **J** cycles
-tracks. DVD/PGS bitmap subtitles retain their placement. Text and ASS dialogue
+For a local video such as `movie.mkv`, the player looks beside it for
+`movie.srt`, `movie.vtt`, `movie.ass` and `movie.ssa`. These files and embedded
+tracks start hidden. **S** shows the selected track. **J** cycles through tracks.
+
+Use **Shift+S** or drop a local subtitle file onto the video to show it
+immediately. This also works with streamed videos. You can drop a video and
+its subtitles together. Open the same subtitle file again to reload edits.
+Each video supports up to 16 external files of up to 8 MiB each.
+
+DVD/PGS bitmap subtitles retain their placement. Text and ASS dialogue
 use a bold monospace font with Unicode support. Overlapping lines appear
 together until each expires. The player ignores advanced ASS styling and skips
 individual cues that the subtitle decoder reports as invalid.

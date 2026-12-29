@@ -3,6 +3,7 @@
 #include <gio/gio.h>
 #include <glib.h>
 #include <stdbool.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -130,9 +131,18 @@ static gboolean set_property(GDBusConnection *connection,
     (void) connection;
     (void) sender;
     (void) object_path;
-    (void) interface_name;
-    (void) value;
-    (void) user_data;
+    if (!strcmp(interface_name, "org.mpris.MediaPlayer2.Player") &&
+        !strcmp(property_name, "Volume")) {
+        double gain = g_variant_get_double(value);
+        if (!isfinite(gain)) {
+            g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Invalid volume");
+            return false;
+        }
+        UpMpris *mpris = user_data;
+        int64_t level = (int64_t) (CLAMP(gain, 0.0, 1.0) * 100.0 + 0.5);
+        mpris->callbacks.command(mpris->callbacks.data, false, "Volume", NULL, level);
+        return true;
+    }
     g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
                 "%s is not supported", property_name);
     return false;
@@ -224,11 +234,11 @@ void up_mpris_status_changed(UpMpris *mpris, const char *status)
         emit_player_property(mpris, "PlaybackStatus", g_variant_new_string(status));
 }
 
-void up_mpris_options_changed(UpMpris *mpris, bool muted, bool looping)
+void up_mpris_options_changed(UpMpris *mpris, double volume, bool looping)
 {
     if (!up_mpris_active(mpris))
         return;
-    emit_player_property(mpris, "Volume", g_variant_new_double(muted ? 0.0 : 1.0));
+    emit_player_property(mpris, "Volume", g_variant_new_double(volume));
     emit_player_property(mpris, "LoopStatus",
                          g_variant_new_string(looping ? "Track" : "None"));
 }

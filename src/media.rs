@@ -176,13 +176,13 @@ impl Media {
         Ok(())
     }
 
-    pub(crate) fn native_mute(&self, muted: bool) {
+    pub(crate) fn native_volume(&self, volume: crate::volume::Volume) {
         #[cfg(target_os = "macos")]
         if let Some(native) = self.native {
-            unsafe { ffi::up_native_playback_mute(native.as_ptr(), i32::from(muted)) };
+            unsafe { ffi::up_native_playback_volume(native.as_ptr(), volume.gain()) };
         }
         #[cfg(not(target_os = "macos"))]
-        let _ = muted;
+        let _ = volume;
     }
 
     pub(crate) unsafe fn active_clock(&self) -> Option<f64> {
@@ -614,20 +614,27 @@ impl Media {
     }
 
     /// # Safety
-    /// Preserve the native resource invariants documented on [`Media`].
-    pub(crate) unsafe fn decode_subtitle_packet(&mut self, track: usize) -> Result<()> {
-        let decoder = &self.subtitle_tracks[track].decoder;
+    /// The packet must belong to this subtitle decoder. Both must be live and
+    /// exclusively accessible for this call.
+    pub(crate) unsafe fn subtitle_cue(
+        stream: &MediaTrack,
+        packet: *mut ffi::UpAvPacket,
+        track: usize,
+        video: Option<&Decoder>,
+        log_subtitles: bool,
+    ) -> Result<Option<SubtitleCue>> {
+        let decoder = &stream.decoder;
         let context = decoder.as_ptr();
         let time_base = decoder.time_base;
         let mut ret = 0;
-        let subtitle = unsafe { ffi::up_av_decode_subtitle(context, self.packet, &mut ret) };
+        let subtitle = unsafe { ffi::up_av_decode_subtitle(context, packet, &mut ret) };
         // All subtitle tracks are decoded, including hidden ones. A damaged
         // cue should not interrupt the video or prevent decoding the next cue.
         if ret < 0 && unsafe { ffi::up_av_error_is_invalid_data(ret) } != 0 {
-            if self.log_subtitles {
+            if log_subtitles {
                 eprintln!("warning: skipped invalid subtitle on track {}", track + 1);
             }
-            return Ok(());
+            return Ok(None);
         }
         if ret < 0 {
             return Err(format!(
@@ -636,13 +643,13 @@ impl Media {
             ));
         }
         if subtitle.is_null() {
-            return Ok(());
+            return Ok(None);
         }
         let subtitle = DropGuard::new(subtitle, |mut subtitle| unsafe {
             ffi::up_av_subtitle_free(&mut subtitle)
         });
-        let packet_pts = unsafe { ffi::up_av_packet_pts(self.packet) };
-        let packet_duration = unsafe { ffi::up_av_packet_duration(self.packet) };
+        let packet_pts = unsafe { ffi::up_av_packet_pts(packet) };
+        let packet_duration = unsafe { ffi::up_av_packet_duration(packet) };
         let mut subtitle_info: ffi::UpSubtitleInfo = unsafe { std::mem::zeroed() };
         unsafe { ffi::up_av_subtitle_info(*subtitle, &mut subtitle_info) };
 
@@ -663,8 +670,9 @@ impl Media {
                 f64::INFINITY
             };
 
-            let video_width = unsafe { ffi::up_av_decoder_width(self.video.as_ptr()) };
-            let video_height = unsafe { ffi::up_av_decoder_height(self.video.as_ptr()) };
+            let video_width = video.map_or(0, |v| unsafe { ffi::up_av_decoder_width(v.as_ptr()) });
+            let video_height =
+                video.map_or(0, |v| unsafe { ffi::up_av_decoder_height(v.as_ptr()) });
             let subtitle_width = unsafe { ffi::up_av_decoder_width(context) };
             let subtitle_height = unsafe { ffi::up_av_decoder_height(context) };
             let canvas_width = if subtitle_width > 0 {
@@ -689,10 +697,7 @@ impl Media {
             let mut bitmap = None;
             let mut has_bitmap = false;
             let mut text = Vec::new();
-            let native_ass = matches!(
-                self.subtitle_tracks[track].label.codec.as_str(),
-                "ASS" | "SSA"
-            );
+            let native_ass = matches!(stream.label.codec.as_str(), "ASS" | "SSA");
 
             for index in 0..subtitle_info.rect_count {
                 let mut rect: ffi::UpSubtitleRectView = unsafe { std::mem::zeroed() };
@@ -774,7 +779,7 @@ impl Media {
                 SubtitleContent::Text(text.join("\n"))
             } else if native_ass {
                 // A drawing or comment may overlap an active dialogue event.
-                return Ok(());
+                return Ok(None);
             } else {
                 SubtitleContent::Clear
             };
@@ -786,6 +791,23 @@ impl Media {
             }
         };
         drop(subtitle);
+        Ok(Some(cue))
+    }
+
+    /// # Safety
+    /// Preserve the native resource invariants documented on [`Media`].
+    pub(crate) unsafe fn decode_subtitle_packet(&mut self, track: usize) -> Result<()> {
+        let Some(cue) = (unsafe {
+            Self::subtitle_cue(
+                &self.subtitle_tracks[track],
+                self.packet,
+                track,
+                Some(&self.video),
+                self.log_subtitles,
+            )?
+        }) else {
+            return Ok(());
+        };
         if self
             .subtitle_seek_target
             .is_some_and(|target| cue.end <= target)

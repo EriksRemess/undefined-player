@@ -35,7 +35,7 @@ struct State {
     duration_us: i64,
     position_us: i64,
     status: PlaybackStatus,
-    muted: bool,
+    volume: u8,
     looping: bool,
     commands: VecDeque<MprisCommand>,
 }
@@ -60,7 +60,7 @@ impl State {
             duration_us: duration_us.max(0),
             position_us: 0,
             status: PlaybackStatus::Playing,
-            muted: false,
+            volume: 100,
             looping: false,
             commands: VecDeque::with_capacity(COMMAND_CAPACITY),
         }
@@ -72,6 +72,9 @@ impl State {
         }
         let command = match (root, method) {
             (true, b"Quit") => MprisCommand::Quit,
+            (false, b"Volume") if (0..=100).contains(&value) => {
+                MprisCommand::SetVolume(value as u8)
+            }
             (false, b"Play") => MprisCommand::Play,
             (false, b"Pause") => MprisCommand::Pause,
             (false, b"PlayPause") => MprisCommand::PlayPause,
@@ -88,6 +91,11 @@ impl State {
             }
             _ => return,
         };
+        if matches!(command, MprisCommand::SetVolume(_))
+            && matches!(self.commands.back(), Some(MprisCommand::SetVolume(_)))
+        {
+            self.commands.pop_back();
+        }
         if self.commands.len() == COMMAND_CAPACITY {
             self.commands.pop_front();
         }
@@ -134,7 +142,7 @@ impl State {
             }
             (false, b"Volume") => {
                 value.kind = ffi::UP_MPRIS_VALUE_DOUBLE;
-                value.real = if self.muted { 0.0 } else { 1.0 };
+                value.real = f64::from(self.volume) / 100.0;
             }
             (false, b"Rate" | b"MinimumRate" | b"MaximumRate") => {
                 value.kind = ffi::UP_MPRIS_VALUE_DOUBLE;
@@ -177,9 +185,9 @@ impl State {
         changed
     }
 
-    fn options(&mut self, muted: bool, looping: bool) -> bool {
-        let changed = (self.muted, self.looping) != (muted, looping);
-        (self.muted, self.looping) = (muted, looping);
+    fn options(&mut self, volume: u8, looping: bool) -> bool {
+        let changed = (self.volume, self.looping) != (volume, looping);
+        (self.volume, self.looping) = (volume, looping);
         changed
     }
 }
@@ -320,9 +328,15 @@ impl Mpris {
             unsafe { ffi::up_mpris_status_changed(self.native.as_ptr(), status.name().as_ptr()) };
         }
     }
-    pub(crate) fn options(&self, muted: bool, looping: bool) {
-        if self.state.borrow_mut().options(muted, looping) {
-            unsafe { ffi::up_mpris_options_changed(self.native.as_ptr(), muted, looping) };
+    pub(crate) fn options(&self, volume: u8, looping: bool) {
+        if self.state.borrow_mut().options(volume, looping) {
+            unsafe {
+                ffi::up_mpris_options_changed(
+                    self.native.as_ptr(),
+                    f64::from(volume) / 100.0,
+                    looping,
+                )
+            };
         }
     }
     pub(crate) fn seeked(&self, position_us: i64) {
@@ -341,6 +355,22 @@ impl Drop for Mpris {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_volume_slider_does_not_displace_pending_transport_commands() {
+        let mut state = State::new(c"Video", None, &MediaSource::File("movie".into()), 100);
+        state.command(false, b"Pause", None, 0);
+        for value in 0..=45 {
+            state.command(false, b"Volume", None, value);
+        }
+        assert_eq!(
+            state.commands,
+            [MprisCommand::Pause, MprisCommand::SetVolume(45)]
+        );
+        assert!(state.options(45, false));
+        assert_eq!(state.property(false, b"Volume").unwrap().real, 0.45);
+    }
+
     #[test]
     fn replacing_media_rejects_delayed_seeks_to_the_previous_track() {
         let previous = State::new(c"First", None, &MediaSource::File("first".into()), 100);
@@ -448,8 +478,8 @@ mod tests {
         assert_eq!(state.property(false, b"Volume").unwrap().real, 1.0);
         let loop_status = state.property(false, b"LoopStatus").unwrap();
         assert_eq!(unsafe { CStr::from_ptr(loop_status.text) }, c"None");
-        assert!(state.options(true, true));
-        assert!(!state.options(true, true));
+        assert!(state.options(0, true));
+        assert!(!state.options(0, true));
         assert_eq!(state.property(false, b"Volume").unwrap().real, 0.0);
         let loop_status = state.property(false, b"LoopStatus").unwrap();
         assert_eq!(unsafe { CStr::from_ptr(loop_status.text) }, c"Track");

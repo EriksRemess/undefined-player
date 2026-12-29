@@ -4,11 +4,10 @@ use crate::loader::Opened;
 use crate::media::{Media, SeekError};
 use crate::metadata::{VideoInfo, source_display_title, source_title};
 use crate::mpris::{Mpris, MprisCommand, PlaybackStatus, seconds_to_microseconds};
-use crate::palette::{Palette, PaletteCommand, PaletteSeek};
+use crate::palette::{Palette, PaletteCommand, PaletteSeek, Tracks};
 use crate::presentation::timeline_text;
 use crate::presentation::{
-    ChapterHeading, PositionNotice, PresentationStats, TopBar, next_track, subtitle_status_text,
-    track_status_text,
+    ChapterHeading, PositionNotice, PresentationStats, TopBar, next_track, track_status_text,
 };
 use crate::renderer::{RendererOverlays, TextOverlay, VideoFrames};
 use crate::subtitles::SubtitleTrack;
@@ -25,11 +24,8 @@ pub(crate) const SEEK_SECONDS: f64 = 10.0;
 
 fn accepts_key_event(key: u32, repeat: bool, palette_open: bool) -> bool {
     !repeat
-        || (palette_open
-            && matches!(
-                key,
-                ffi::UpKey_UP_KEY_UP | ffi::UpKey_UP_KEY_DOWN | ffi::UpKey_UP_KEY_BACKSPACE
-            ))
+        || matches!(key, ffi::UpKey_UP_KEY_UP | ffi::UpKey_UP_KEY_DOWN)
+        || (palette_open && key == ffi::UpKey_UP_KEY_BACKSPACE)
 }
 
 pub(crate) fn startup_background(video_available: bool) -> Result<Option<VideoFrame>> {
@@ -154,8 +150,8 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
         }
     }
     let native_playback = media.is_native();
-    media.audio_control().set_muted(app.muted)?;
-    media.native_mute(app.muted);
+    media.audio_control().set_volume(app.volume)?;
+    media.native_volume(app.volume);
     let mut video_info_pending = media.video_queue.is_empty();
     let mut video_info = unsafe {
         VideoInfo::inspect(
@@ -166,24 +162,25 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
                 .map_or(ptr::null_mut(), |frame| frame.as_ptr()),
         )
     };
-    let audio_labels = media
-        .audio_tracks
-        .iter()
-        .map(|track| track.label.clone())
-        .collect::<Vec<_>>();
-    let subtitle_labels = media
-        .subtitle_tracks
-        .iter()
-        .map(|track| track.label.clone())
-        .collect::<Vec<_>>();
-    let audio_track_count = audio_labels.len();
-    let subtitle_track_count = subtitle_labels.len();
-    let subtitles_available = subtitle_track_count > 0;
-    let mut selected_audio_track = media.selected_audio_track;
+    let mut tracks = Tracks {
+        audio: media
+            .audio_tracks
+            .iter()
+            .map(|track| track.label.clone())
+            .collect(),
+        subtitles: media
+            .subtitle_tracks
+            .iter()
+            .map(|track| track.label.clone())
+            .collect(),
+        audio_index: media.selected_audio_track,
+        ..Default::default()
+    };
+    let audio_track_count = tracks.audio.len();
     if audio_track_count > 0 {
         eprintln!(
             "audio: track {} selected via {}",
-            selected_audio_track + 1,
+            tracks.audio_index + 1,
             if native_playback {
                 "AVFoundation".into()
             } else {
@@ -192,9 +189,10 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
         );
     }
     let mut video_details = video_info.overlay_text(
-        audio_labels
-            .get(selected_audio_track)
-            .map(|label| (selected_audio_track, audio_track_count, label)),
+        tracks
+            .audio
+            .get(tracks.audio_index)
+            .map(|label| (tracks.audio_index, audio_track_count, label)),
     );
     let media_duration = media.duration();
     let mut resume_session =
@@ -250,13 +248,14 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
         artwork.as_ref().map(|artwork| artwork.path.as_path()),
     );
     if let Some(mpris) = &mpris {
-        mpris.options(app.muted, false);
+        mpris.options(app.volume.percent(), false);
         mpris.navigation(
             chapters.target(0.0, false).is_some(),
             chapters.target(0.0, true).is_some(),
         );
     }
     let audio_control = media.audio_control();
+    let mut external = crate::external::ExternalFiles::new(source.local_path());
     let decoder = DecodeWorker::start(media, source, perf_log);
     let mut clock = WallClock::new(clock_origin);
     clock.set_paused(resume_prompt.is_some());
@@ -264,7 +263,7 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
     let mut previous_video = None;
     let mut video_queue = VecDeque::new();
     let mut subtitle_queue = VecDeque::new();
-    let mut subtitle_tracks = (0..subtitle_track_count)
+    let mut subtitle_tracks = (0..tracks.subtitles.len())
         .map(|_| SubtitleTrack::default())
         .collect::<Vec<_>>();
     let mut running = true;
@@ -274,8 +273,7 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
 
     let mut info_visible = false;
     let mut palette = Palette::new();
-    let mut subtitles_visible = false;
-    let mut selected_subtitle_track = 0;
+    let mut wheel = crate::volume::Wheel::default();
     let mut redraw = true;
     let mut new_frame_pending = true;
     let mut top_bar = TopBar::new();
@@ -299,6 +297,8 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
     let mut last_native_overlay = Instant::now();
     while running {
         let was_opening = opening.busy();
+        let mut volume = app.volume;
+        let mut show_volume = false;
         let mut presented_this_iteration = false;
         let mut event: ffi::UpEvent = unsafe { std::mem::zeroed() };
         while unsafe { ffi::up_platform_poll_event(&mut event) } != 0 {
@@ -398,6 +398,15 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
                         redraw = true;
                     }
                 }
+                ffi::UpEventType_UP_EVENT_MOUSE_WHEEL
+                    if !palette.open && resume_prompt.is_none() =>
+                {
+                    let delta = wheel.delta(event.y);
+                    if delta != 0 {
+                        volume.adjust(delta);
+                        show_volume = true;
+                    }
+                }
                 ffi::UpEventType_UP_EVENT_KEY_DOWN => {
                     if !accepts_key_event(event.key, event.repeat != 0, palette.open) {
                         continue;
@@ -421,6 +430,7 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
                         continue;
                     }
                     let mut requested_audio_track = None;
+                    let mut preference_saved = false;
                     let (action, seek_command) = if palette.open {
                         let selection = match event.key {
                             ffi::UpKey_UP_KEY_ESCAPE => {
@@ -429,8 +439,7 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
                                 None
                             }
                             ffi::UpKey_UP_KEY_RETURN => {
-                                let selection =
-                                    palette.activate(audio_track_count > 1, subtitles_available);
+                                let selection = palette.activate(&tracks);
                                 if selection.is_some() {
                                     palette.open = false;
                                     unsafe {
@@ -444,10 +453,7 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
                                 None
                             }
                             ffi::UpKey_UP_KEY_DOWN => {
-                                let last = palette
-                                    .rows(audio_track_count > 1, subtitles_available)
-                                    .len()
-                                    .saturating_sub(1);
+                                let last = palette.rows(&tracks).len().saturating_sub(1);
                                 palette.selected = palette.selected.saturating_add(1).min(last);
                                 None
                             }
@@ -460,6 +466,31 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
                         };
                         redraw = true;
                         match selection {
+                            Some(PaletteCommand::LoadSubtitles) => {
+                                opening.choose_file(window, true);
+                                continue;
+                            }
+                            Some(PaletteCommand::Volume(percent)) => {
+                                volume.set(percent);
+                                show_volume = true;
+                                continue;
+                            }
+                            Some(PaletteCommand::AudioTrack(index)) => {
+                                if index == tracks.audio_index {
+                                    continue;
+                                }
+                                requested_audio_track = Some(index);
+                                (Some(Action::CycleAudio), None)
+                            }
+                            Some(PaletteCommand::SubtitleTrack(index)) => {
+                                external.keep_selection();
+                                if let Some(index) = index {
+                                    tracks.subtitle_index = index;
+                                }
+                                tracks.subtitles_visible = index.is_some();
+                                position_notice.show_text(tracks.subtitle_status());
+                                continue;
+                            }
                             Some(PaletteCommand::AudioLanguage(language)) => {
                                 if let Err(error) = config.set_preferred_audio_language(&language) {
                                     eprintln!("warning: {error}");
@@ -467,11 +498,12 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
                                         .show_text(c"COULD NOT SAVE SETTINGS".to_owned());
                                     continue;
                                 }
+                                preference_saved = true;
                                 requested_audio_track = if language == "auto" {
-                                    (!audio_labels.is_empty()).then_some(0)
+                                    (!tracks.audio.is_empty()).then_some(0)
                                 } else {
                                     crate::language::preferred_track(
-                                        audio_labels.iter().map(|label| label.language.as_deref()),
+                                        tracks.audio.iter().map(|label| label.language.as_deref()),
                                         &language,
                                     )
                                 };
@@ -487,7 +519,7 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
                                     .expect("generated status text contains no NUL bytes"),
                                 );
                                 if requested_audio_track.is_none()
-                                    || requested_audio_track == Some(selected_audio_track)
+                                    || requested_audio_track == Some(tracks.audio_index)
                                 {
                                     continue;
                                 }
@@ -519,12 +551,43 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
                             Some(PaletteCommand::Input(_)) | None => continue,
                         }
                     } else {
-                        if event.key == ffi::UpKey_UP_KEY_P
-                            && event.modifiers == (ffi::UP_MOD_CTRL | ffi::UP_MOD_SHIFT)
+                        if matches!(event.key, ffi::UpKey_UP_KEY_UP | ffi::UpKey_UP_KEY_DOWN) {
+                            volume.adjust(if event.key == ffi::UpKey_UP_KEY_UP {
+                                5
+                            } else {
+                                -5
+                            });
+                            show_volume = true;
+                            continue;
+                        }
+                        if event.key == ffi::UpKey_UP_KEY_S && event.modifiers == ffi::UP_MOD_SHIFT
                         {
+                            opening.choose_file(window, true);
+                            continue;
+                        }
+                        let menu = match (event.key, event.modifiers) {
+                            (ffi::UpKey_UP_KEY_P, modifiers)
+                                if modifiers == (ffi::UP_MOD_CTRL | ffi::UP_MOD_SHIFT) =>
+                            {
+                                Some(("", 0))
+                            }
+                            (ffi::UpKey_UP_KEY_A, ffi::UP_MOD_SHIFT) => {
+                                Some(("audio ", tracks.audio_index))
+                            }
+                            (ffi::UpKey_UP_KEY_J, ffi::UP_MOD_SHIFT) => Some((
+                                "subtitles ",
+                                if tracks.subtitles_visible {
+                                    tracks.subtitle_index + 1
+                                } else {
+                                    0
+                                },
+                            )),
+                            _ => None,
+                        };
+                        if let Some((prefix, index)) = menu {
                             palette.open = true;
-                            palette.query.clear();
-                            palette.selected = 0;
+                            palette.query = prefix.into();
+                            palette.selected = index;
                             unsafe { ffi::up_platform_start_text_input(window.as_ptr(), 1) };
                             redraw = true;
                             continue;
@@ -633,31 +696,13 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
                             redraw = true;
                         }
                         Some(Action::ToggleMute) => {
-                            let requested = !app.muted;
-                            audio_control.set_muted(requested)?;
-                            if native_playback {
-                                decoder.lock()?.native_mute(requested);
-                            }
-                            app.muted = requested;
-                            if let Some(mpris) = &mpris {
-                                mpris.options(app.muted, looping);
-                            }
-                            let status = if app.muted {
-                                "AUDIO: MUTED"
-                            } else {
-                                "AUDIO: ON"
-                            };
-                            eprintln!("{}", status.to_ascii_lowercase());
-                            position_notice.show_text(
-                                CString::new(status)
-                                    .expect("generated status text contains no NUL bytes"),
-                            );
-                            redraw = true;
+                            volume.toggle();
+                            show_volume = true;
                         }
                         Some(Action::ToggleLoop) => {
                             looping.toggle();
                             if let Some(mpris) = &mpris {
-                                mpris.options(app.muted, looping);
+                                mpris.options(app.volume.percent(), looping);
                             }
                             let status = if looping { "LOOP: ON" } else { "LOOP: OFF" };
                             eprintln!("{}", status.to_ascii_lowercase());
@@ -676,7 +721,7 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
                         }
                         Some(Action::CycleAudio) if audio_track_count > 1 => {
                             let next = requested_audio_track.unwrap_or_else(|| {
-                                next_track(selected_audio_track, audio_track_count)
+                                next_track(tracks.audio_index, audio_track_count)
                             });
                             let requested_target = clock.now();
                             let mut media = decoder.lock()?;
@@ -686,7 +731,7 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
                                     Err(SeekError::Unavailable(error)) => {
                                         eprintln!("warning: could not switch audio track: {error}");
                                         position_notice.show_text(
-                                            if requested_audio_track.is_some() {
+                                            if preference_saved {
                                                 c"PREFERENCE SAVED; AUDIO SWITCH UNAVAILABLE"
                                             } else {
                                                 c"AUDIO SWITCH UNAVAILABLE"
@@ -707,17 +752,17 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
                             clock.seek(playback_target);
                             pending_seek_anchor = Some(playback_target);
                             chapters.seeked(playback_target - playback_start);
-                            selected_audio_track = next;
+                            tracks.audio_index = next;
                             video_details = video_info.overlay_text(Some((
-                                selected_audio_track,
+                                tracks.audio_index,
                                 audio_track_count,
-                                &audio_labels[selected_audio_track],
+                                &tracks.audio[tracks.audio_index],
                             )));
                             position_notice.show_text(track_status_text(
                                 "AUDIO",
-                                selected_audio_track,
+                                tracks.audio_index,
                                 audio_track_count,
-                                &audio_labels[selected_audio_track],
+                                &tracks.audio[tracks.audio_index],
                             ));
                             if let Some(mpris) = &mpris {
                                 mpris.seeked(seconds_to_microseconds(
@@ -727,26 +772,18 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
                             redraw = true;
                             new_frame_pending = true;
                         }
-                        Some(Action::ToggleSubtitles) if subtitles_available => {
-                            subtitles_visible.toggle();
-                            position_notice.show_text(subtitle_status_text(
-                                subtitles_visible,
-                                selected_subtitle_track,
-                                subtitle_track_count,
-                                &subtitle_labels[selected_subtitle_track],
-                            ));
+                        Some(Action::ToggleSubtitles) if !tracks.subtitles.is_empty() => {
+                            external.keep_selection();
+                            tracks.subtitles_visible.toggle();
+                            position_notice.show_text(tracks.subtitle_status());
                             redraw = true;
                         }
-                        Some(Action::CycleSubtitles) if subtitles_available => {
-                            selected_subtitle_track =
-                                next_track(selected_subtitle_track, subtitle_track_count);
-                            subtitles_visible = true;
-                            position_notice.show_text(subtitle_status_text(
-                                true,
-                                selected_subtitle_track,
-                                subtitle_track_count,
-                                &subtitle_labels[selected_subtitle_track],
-                            ));
+                        Some(Action::CycleSubtitles) if !tracks.subtitles.is_empty() => {
+                            external.keep_selection();
+                            tracks.subtitle_index =
+                                next_track(tracks.subtitle_index, tracks.subtitles.len());
+                            tracks.subtitles_visible = true;
+                            position_notice.show_text(tracks.subtitle_status());
                             redraw = true;
                         }
                         Some(
@@ -769,11 +806,17 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
         if let Some(mpris) = &mpris {
             mpris.dispatch();
             while let Some(command) = mpris.take_command() {
-                if resume_prompt.is_some() && command != MprisCommand::Quit {
+                if resume_prompt.is_some()
+                    && !matches!(command, MprisCommand::Quit | MprisCommand::SetVolume(_))
+                {
                     continue;
                 }
                 match command {
                     MprisCommand::Quit => running = false,
+                    MprisCommand::SetVolume(percent) => {
+                        volume.set(percent);
+                        show_volume = true;
+                    }
                     command @ (MprisCommand::NextChapter | MprisCommand::PreviousChapter) => {
                         let position = pending_position.unwrap_or_else(|| {
                             chapters.playback_position(
@@ -833,6 +876,23 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
                 }
             }
         }
+        if show_volume {
+            audio_control.set_volume(volume)?;
+            if native_playback {
+                decoder.lock()?.native_volume(volume);
+            }
+            app.volume = volume;
+            if let Some(mpris) = &mpris {
+                mpris.options(volume.percent(), looping);
+            }
+            let status = if volume.percent() == 0 {
+                c"AUDIO: MUTED".to_owned()
+            } else {
+                CString::new(format!("VOLUME: {}%", volume.percent())).unwrap()
+            };
+            position_notice.show_text(status);
+            redraw = true;
+        }
         cursor.update(window);
         redraw |= renderer.update_window_shape(app.shape.as_ref())?;
         redraw |= renderer.set_close_hovered(
@@ -854,6 +914,28 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
         if let Some(message) = opening.notice.take() {
             position_notice.show_text(message.to_owned());
             redraw = true;
+        }
+        for path in opening.take_subtitles() {
+            if let Err(error) = external.request(path) {
+                eprintln!("warning: {error}");
+                position_notice.show_text(c"TOO MANY SUBTITLE FILES".to_owned());
+                redraw = true;
+            }
+        }
+        let track_count = tracks.subtitles.len();
+        match external.poll(&mut tracks.subtitles) {
+            Ok(Some(index)) => {
+                tracks.subtitle_index = index;
+                tracks.subtitles_visible = true;
+                position_notice.show_text(tracks.subtitle_status());
+                redraw = true;
+            }
+            Ok(None) => redraw |= palette.open && track_count != tracks.subtitles.len(),
+            Err(error) => {
+                eprintln!("warning: could not load subtitles: {error}");
+                position_notice.show_text(c"COULD NOT LOAD SUBTITLES".to_owned());
+                redraw = true;
+            }
         }
         let mut seek_failed = false;
         if let Some(position) = pending_position.take() {
@@ -925,9 +1007,10 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
             {
                 video_info = unsafe { VideoInfo::inspect(&media, frame.frame.as_ptr()) };
                 video_details = video_info.overlay_text(
-                    audio_labels
-                        .get(selected_audio_track)
-                        .map(|label| (selected_audio_track, audio_track_count, label)),
+                    tracks
+                        .audio
+                        .get(tracks.audio_index)
+                        .map(|label| (tracks.audio_index, audio_track_count, label)),
                 );
                 video_info_pending = false;
             }
@@ -956,6 +1039,12 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
 
         for track in &mut subtitle_tracks {
             redraw |= track.update(playback_time);
+        }
+        let external_index = tracks.subtitle_index.checked_sub(subtitle_tracks.len());
+        if tracks.subtitles_visible
+            && let Some(index) = external_index
+        {
+            redraw |= external.tracks[index].update(playback_time - playback_start);
         }
 
         if paused {
@@ -1088,9 +1177,7 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
                 .index()
                 .and_then(|index| chapters.label(index))
                 .unwrap_or(&title);
-            let palette_text = palette
-                .open
-                .then(|| palette.display(audio_track_count > 1, subtitles_available));
+            let palette_text = palette.open.then(|| palette.display(&tracks));
             let prompt_text = resume_prompt.as_ref().map(crate::resume::Prompt::text);
             let display_started = Instant::now();
             renderer.display(
@@ -1118,9 +1205,13 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
                     }),
                     scrubber,
                     chapter_markers: &chapter_markers,
-                    subtitle: subtitles_visible
-                        .then(|| subtitle_tracks[selected_subtitle_track].current())
-                        .flatten(),
+                    subtitle: if !tracks.subtitles_visible {
+                        None
+                    } else if let Some(index) = external_index {
+                        external.tracks[index].current()
+                    } else {
+                        subtitle_tracks[tracks.subtitle_index].current()
+                    },
                     palette: prompt_text.as_deref().or(palette_text.as_deref()),
                 },
             )?;
@@ -1241,15 +1332,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn repeats_only_edit_or_navigate_an_open_palette() {
-        for key in [
-            ffi::UpKey_UP_KEY_UP,
-            ffi::UpKey_UP_KEY_DOWN,
-            ffi::UpKey_UP_KEY_BACKSPACE,
-        ] {
+    fn repeats_adjust_volume_or_navigate_an_open_palette() {
+        for key in [ffi::UpKey_UP_KEY_UP, ffi::UpKey_UP_KEY_DOWN] {
             assert!(accepts_key_event(key, true, true));
-            assert!(!accepts_key_event(key, true, false));
+            assert!(accepts_key_event(key, true, false));
         }
+        assert!(accepts_key_event(ffi::UpKey_UP_KEY_BACKSPACE, true, true));
+        assert!(!accepts_key_event(ffi::UpKey_UP_KEY_BACKSPACE, true, false));
         for key in [
             ffi::UpKey_UP_KEY_RETURN,
             ffi::UpKey_UP_KEY_SPACE,

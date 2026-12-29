@@ -115,6 +115,12 @@ unsafe extern "C" {
     pub fn up_av_video_decoder_available(
         name: *const ::std::os::raw::c_char,
     ) -> ::std::os::raw::c_int;
+    pub fn up_av_subtitles_open(
+        format: *mut *mut UpAvFormat,
+        name: *const std::ffi::c_char,
+        bytes: *const u8,
+        length: usize,
+    ) -> i32;
     pub fn up_av_format_open(
         format: *mut *mut UpAvFormat,
         source: *const ::std::os::raw::c_char,
@@ -387,6 +393,9 @@ pub const UpEventType_UP_EVENT_MOUSE_LEAVE: UpEventType = 11;
 pub const UpEventType_UP_EVENT_TEXT_INPUT: UpEventType = 12;
 pub const UpEventType_UP_EVENT_DROP_FILE: UpEventType = 13;
 pub const UpEventType_UP_EVENT_DROP_TEXT: UpEventType = 14;
+pub const UpEventType_UP_EVENT_MOUSE_WHEEL: UpEventType = 15;
+pub const UpEventType_UP_EVENT_DROP_BEGIN: UpEventType = 16;
+pub const UpEventType_UP_EVENT_DROP_COMPLETE: UpEventType = 17;
 pub type UpEventType = ::std::os::raw::c_uint;
 pub const UpKey_UP_KEY_OTHER: UpKey = 0;
 pub const UpKey_UP_KEY_Q: UpKey = 1;
@@ -453,6 +462,7 @@ unsafe extern "C" {
         window: *mut UpWindow,
         callback: unsafe extern "C" fn(*mut std::ffi::c_void, *const *const std::ffi::c_char, i32),
         data: *mut std::ffi::c_void,
+        subtitles: i32,
     );
     pub fn up_window_set_title(window: *mut UpWindow, title: *const std::ffi::c_char);
     pub fn up_window_set_launcher(window: *mut UpWindow, active: i32);
@@ -674,7 +684,7 @@ unsafe extern "C" {
     pub fn up_mpris_error(mpris: *const UpMpris) -> *const ::std::ffi::c_char;
     pub fn up_mpris_dispatch(mpris: *mut UpMpris);
     pub fn up_mpris_status_changed(mpris: *mut UpMpris, status: *const ::std::ffi::c_char);
-    pub fn up_mpris_options_changed(mpris: *mut UpMpris, muted: bool, looping: bool);
+    pub fn up_mpris_options_changed(mpris: *mut UpMpris, volume: f64, looping: bool);
     pub fn up_mpris_navigation_changed(mpris: *mut UpMpris, previous: bool, next: bool);
     pub fn up_mpris_seeked(mpris: *mut UpMpris, position_us: i64);
     pub fn up_mpris_destroy(mpris: *mut UpMpris);
@@ -773,7 +783,7 @@ unsafe extern "C" {
         path: *const std::ffi::c_char,
     ) -> *mut std::ffi::c_void;
     pub fn up_native_playback_pause(playback: *mut std::ffi::c_void, paused: i32);
-    pub fn up_native_playback_mute(playback: *mut std::ffi::c_void, muted: i32);
+    pub fn up_native_playback_volume(playback: *mut std::ffi::c_void, gain: f32);
     pub fn up_native_playback_seek(playback: *mut std::ffi::c_void, seconds: f64);
     pub fn up_native_playback_time(playback: *mut std::ffi::c_void) -> f64;
     pub fn up_native_playback_status(playback: *mut std::ffi::c_void) -> i32;

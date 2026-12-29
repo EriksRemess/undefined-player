@@ -281,7 +281,7 @@ fn media_tracks_cycle_and_report_available_metadata() {
     };
     assert_eq!(
         track_status_text("AUDIO", 1, 2, &unlabeled).to_bytes(),
-        b"AUDIO: 2 / 2"
+        b"AUDIO: 2 / 2 - COMMENTARY - AC3"
     );
     assert_eq!(
         subtitle_status_text(false, 1, 3, &labeled).to_bytes(),

@@ -85,6 +85,9 @@ int up_av_format_open(UpAvFormat **format, const char *source, int network,
                       void *interrupt_opaque,
                       UpAvInterruptCallback interrupt_callback,
                       int select_hls, int *selected_hls);
+// bytes must remain readable until up_av_format_close.
+int up_av_subtitles_open(UpAvFormat **format, const char *name,
+                         const uint8_t *bytes, size_t length);
 int up_av_format_find_stream_info(UpAvFormat *format);
 void up_av_format_close(UpAvFormat **format);
 int up_av_select_video_stream(UpAvFormat *format, unsigned int rank);

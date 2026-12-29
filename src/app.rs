@@ -8,6 +8,7 @@ use crate::{Result, ffi};
 use std::ffi::{CStr, OsStr, c_char, c_void};
 use std::mem::DropGuard;
 use std::os::unix::ffi::OsStrExt;
+use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -79,9 +80,17 @@ unsafe extern "C" fn chosen(data: *mut c_void, files: *const *const c_char, _: i
     let _ = sender.send(result);
 }
 
+#[derive(Default)]
+struct FileDrop {
+    video: Option<MediaSource>,
+    subtitles: Vec<PathBuf>,
+}
+
 pub(crate) struct Opening {
+    dropping: Option<FileDrop>,
     loader: Loader,
-    dialog: Option<mpsc::Receiver<Choice>>,
+    dialog: Option<(mpsc::Receiver<Choice>, bool)>,
+    subtitles: Vec<PathBuf>,
     pub(crate) notice: Option<&'static CStr>,
     initial: bool,
 }
@@ -96,7 +105,37 @@ impl Opening {
         if crate::macos_app::choosing_file() {
             return true;
         }
-        self.dialog.is_some()
+        self.dialog.is_some() || self.dropping.is_some()
+    }
+
+    // A single drag can span several event pumps. Hold everything until SDL
+    // completes the drop, even when the subtitles arrive before the video.
+    fn dropped(&mut self, source: MediaSource) {
+        let Some(batch) = &mut self.dropping else {
+            self.request(source);
+            return;
+        };
+        match source {
+            MediaSource::File(path) if crate::external::supported(&path) => {
+                if batch.subtitles.len() < crate::external::MAX_TRACKS {
+                    batch.subtitles.push(path);
+                } else {
+                    self.notice = Some(c"TOO MANY SUBTITLE FILES");
+                }
+            }
+            video => batch.video = Some(video),
+        }
+    }
+
+    fn finish_drop(&mut self) {
+        if let Some(batch) = self.dropping.take() {
+            if let Some(video) = batch.video {
+                self.request(video);
+            }
+            for path in batch.subtitles {
+                self.request(MediaSource::File(path));
+            }
+        }
     }
 
     fn request(&mut self, source: MediaSource) {
@@ -105,13 +144,36 @@ impl Opening {
         if self
             .dialog
             .as_ref()
-            .is_some_and(|dialog| dialog.try_recv().is_ok())
+            .is_some_and(|(dialog, _)| dialog.try_recv().is_ok())
         {
             self.dialog = None;
+        }
+        if let MediaSource::File(path) = &source
+            && crate::external::supported(path)
+        {
+            if self.subtitles.len() < crate::external::MAX_TRACKS {
+                self.subtitles.push(path.clone());
+            } else {
+                self.notice = Some(c"TOO MANY SUBTITLE FILES");
+            }
+            return;
+        }
+        if self.busy() {
+            self.subtitles.clear();
         }
         self.initial = false;
         self.notice = None;
         self.loader.request(source);
+    }
+
+    // Files dropped together can arrive in either order. Keep captions with
+    // the pending video until it replaces the currently playing session.
+    pub(crate) fn take_subtitles(&mut self) -> Vec<PathBuf> {
+        if self.busy() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut self.subtitles)
+        }
     }
 
     fn accept_link(&mut self, source: Option<MediaSource>) {
@@ -124,43 +186,56 @@ impl Opening {
 
     pub(crate) fn activate(&mut self, window: &Window, action: OpenAction) {
         match action {
-            OpenAction::File => {
-                if self.choosing() {
-                    return;
-                }
-                #[cfg(target_os = "macos")]
-                if crate::macos_app::is_bundle() {
-                    crate::macos_app::open_file();
-                    return;
-                }
-                let (sender, receiver) = mpsc::channel::<Choice>();
-                self.dialog = Some(receiver);
-                unsafe {
-                    ffi::up_window_choose_file(
-                        window.as_ptr(),
-                        chosen,
-                        Box::into_raw(Box::new(sender)).cast(),
-                    )
-                };
-            }
+            OpenAction::File => self.choose_file(window, false),
             OpenAction::Paste => self.accept_link(clipboard_link()),
         }
+    }
+
+    pub(crate) fn choose_file(&mut self, window: &Window, subtitles: bool) {
+        if self.choosing() {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if !subtitles && crate::macos_app::is_bundle() {
+            crate::macos_app::open_file();
+            return;
+        }
+        let (sender, receiver) = mpsc::channel::<Choice>();
+        self.dialog = Some((receiver, subtitles));
+        unsafe {
+            ffi::up_window_choose_file(
+                window.as_ptr(),
+                chosen,
+                Box::into_raw(Box::new(sender)).cast(),
+                i32::from(subtitles),
+            )
+        };
     }
 
     /// # Safety
     /// Process the event immediately after polling, while SDL's drop data is live.
     pub(crate) unsafe fn event(&mut self, window: &Window, event: &ffi::UpEvent) -> bool {
         match event.type_ {
+            ffi::UpEventType_UP_EVENT_DROP_BEGIN => {
+                self.dropping = Some(FileDrop::default());
+                return false;
+            }
+            ffi::UpEventType_UP_EVENT_DROP_COMPLETE => {
+                self.finish_drop();
+                return false;
+            }
             ffi::UpEventType_UP_EVENT_DROP_FILE | ffi::UpEventType_UP_EVENT_DROP_TEXT
                 if !event.drop_data.is_null() =>
             {
                 let value = unsafe { CStr::from_ptr(event.drop_data) };
                 if event.type_ == ffi::UpEventType_UP_EVENT_DROP_FILE {
-                    self.request(MediaSource::File(
+                    self.dropped(MediaSource::File(
                         OsStr::from_bytes(value.to_bytes()).into(),
                     ));
+                } else if let Some(source) = value.to_str().ok().and_then(link) {
+                    self.dropped(source);
                 } else {
-                    self.accept_link(value.to_str().ok().and_then(link));
+                    self.accept_link(None);
                 }
             }
             ffi::UpEventType_UP_EVENT_KEY_DOWN if event.repeat == 0 => {
@@ -168,6 +243,7 @@ impl Opening {
                     self.activate(window, action);
                 } else if event.key == ffi::UpKey_UP_KEY_ESCAPE && self.busy() {
                     self.loader.cancel();
+                    self.subtitles.clear();
                     self.initial = false;
                     self.notice = Some(c"OPEN CANCELLED");
                 } else {
@@ -181,14 +257,21 @@ impl Opening {
 
     pub(crate) fn poll(&mut self) -> Result<Option<Opened>> {
         #[cfg(target_os = "macos")]
-        if let Some(source) = crate::macos_app::take_source()? {
-            self.request(source);
+        while let Some(source) = crate::macos_app::take_source()? {
+            self.dropped(source);
         }
-        if let Some(receiver) = &self.dialog
+        if let Some((receiver, subtitles)) = &self.dialog
             && let Ok(result) = receiver.try_recv()
         {
+            let subtitles = *subtitles;
             self.dialog = None;
             match result {
+                Ok(Some(source))
+                    if subtitles
+                        && !source.local_path().is_some_and(crate::external::supported) =>
+                {
+                    self.notice = Some(c"UNSUPPORTED SUBTITLE FILE");
+                }
                 Ok(Some(source)) => self.request(source),
                 Ok(None) => {}
                 Err(error) => {
@@ -204,6 +287,7 @@ impl Opening {
             }
             Some(Err(error)) if self.initial => Err(error),
             Some(Err(error)) => {
+                self.subtitles.clear();
                 eprintln!("warning: {error}");
                 self.notice = Some(if error == crate::youtube::MISSING_RESOLVER {
                     c"YOUTUBE REQUIRES YT-DLP"
@@ -224,7 +308,7 @@ pub(crate) struct App<'window> {
     pub(crate) window: &'window Window,
     pub(crate) shape: Option<WindowShape<'window>>,
     pub(crate) fullscreen: bool,
-    pub(crate) muted: bool,
+    pub(crate) volume: crate::volume::Volume,
     pub(crate) perf: bool,
 }
 
@@ -251,12 +335,14 @@ pub(crate) unsafe fn run(source: Option<MediaSource>, perf: bool) -> Result<()> 
         renderer,
         opening: Opening {
             loader,
+            dropping: None,
             dialog: None,
+            subtitles: Vec::new(),
             notice: None,
             initial,
         },
         fullscreen: false,
-        muted: false,
+        volume: Default::default(),
         perf,
     };
     let mut next = app.launcher()?;
@@ -336,6 +422,10 @@ impl App<'_> {
             if let Some(opened) = self.opening.poll()? {
                 return Ok(Some(opened));
             }
+            if !self.opening.busy() && !self.opening.subtitles.is_empty() {
+                self.opening.subtitles.clear();
+                self.opening.notice = Some(c"OPEN A VIDEO FIRST");
+            }
             redraw |= busy != self.opening.busy();
             if let Some(notice) = self.opening.notice.take() {
                 status = notice;
@@ -384,7 +474,9 @@ mod tests {
         let (sender, receiver) = mpsc::channel();
         let mut opening = Opening {
             loader: unsafe { Loader::new(None, false) },
-            dialog: Some(receiver),
+            dropping: None,
+            dialog: Some((receiver, false)),
+            subtitles: Vec::new(),
             initial: false,
             notice: None,
         };
@@ -468,6 +560,33 @@ mod tests {
             let files = [selection, std::ptr::null()];
             unsafe { chosen(Box::into_raw(Box::new(sender)).cast(), files.as_ptr(), -1) };
             assert_eq!(receiver.recv().unwrap().unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn captions_wait_for_their_video_and_never_follow_a_superseding_request() {
+        let mut opening = Opening {
+            loader: unsafe { Loader::new(None, false) },
+            dropping: None,
+            dialog: None,
+            subtitles: Vec::new(),
+            initial: false,
+            notice: None,
+        };
+        for batch in [["one.mp4", "one.srt"], ["one.srt", "one.mp4"]] {
+            opening.dropping = Some(FileDrop::default());
+            for path in batch {
+                opening.dropped(MediaSource::File(path.into()));
+                assert!(opening.take_subtitles().is_empty());
+                assert!(!opening.busy());
+            }
+            opening.finish_drop();
+            assert!(opening.busy());
+            assert!(opening.take_subtitles().is_empty());
+            assert_eq!(opening.subtitles, [PathBuf::from("one.srt")]);
+            opening.request(MediaSource::File("two.mp4".into()));
+            opening.loader.cancel();
+            assert!(opening.take_subtitles().is_empty());
         }
     }
 }

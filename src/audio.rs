@@ -1,5 +1,6 @@
 use crate::decoder::ffmpeg_error;
 use crate::media::AV_NOPTS_VALUE;
+use crate::volume::Volume;
 use crate::window::sdl_error;
 use crate::{Result, ffi};
 use std::collections::VecDeque;
@@ -26,7 +27,7 @@ pub(crate) struct AudioControl(Arc<Mutex<AudioControlState>>);
 #[derive(Default)]
 struct AudioControlState {
     streams: Vec<*mut ffi::UpAudioStream>,
-    muted: bool,
+    volume: Volume,
 }
 
 // SAFETY: stream lifetime is serialized by the mutex, and SDL documents stream gain
@@ -42,11 +43,9 @@ impl AudioControl {
 
     unsafe fn attach(&self, stream: *mut ffi::UpAudioStream) -> Result<()> {
         let mut state = self.lock()?;
-        if unsafe { ffi::up_audio_stream_set_gain(stream, if state.muted { 0.0 } else { 1.0 }) }
-            == 0
-        {
+        if unsafe { ffi::up_audio_stream_set_gain(stream, state.volume.gain()) } == 0 {
             return Err(format!(
-                "could not initialize audio mute state: {}",
+                "could not initialize audio volume: {}",
                 sdl_error()
             ));
         }
@@ -65,30 +64,18 @@ impl AudioControl {
         state.streams.retain(|candidate| *candidate != stream);
     }
 
-    pub(crate) fn set_muted(&self, muted: bool) -> Result<()> {
+    pub(crate) fn set_volume(&self, volume: Volume) -> Result<()> {
         let mut state = self.lock()?;
-        if state.muted == muted {
+        if state.volume == volume {
             return Ok(());
         }
         for &stream in &state.streams {
-            if unsafe { ffi::up_audio_stream_set_gain(stream, if muted { 0.0 } else { 1.0 }) } == 0
-            {
-                return Err(format!(
-                    "could not change audio mute state: {}",
-                    sdl_error()
-                ));
+            if unsafe { ffi::up_audio_stream_set_gain(stream, volume.gain()) } == 0 {
+                return Err(format!("could not change audio volume: {}", sdl_error()));
             }
         }
-        state.muted = muted;
+        state.volume = volume;
         Ok(())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn is_muted(&self) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .muted
     }
 }
 

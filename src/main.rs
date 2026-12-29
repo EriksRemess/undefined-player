@@ -12,6 +12,7 @@ mod clock;
 mod config;
 mod decoder;
 mod deinterlace;
+mod external;
 #[allow(warnings, clippy::all)]
 mod ffi;
 mod geometry;
@@ -35,6 +36,7 @@ mod renderer;
 mod resume;
 mod source;
 mod subtitles;
+mod volume;
 mod window;
 mod worker;
 mod youtube;

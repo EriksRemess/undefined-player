@@ -1112,16 +1112,29 @@ fn playback_child() {
             let mut audio = unsafe { AudioOutput::create(control.clone()) }.unwrap();
             unsafe { audio.set_paused(false) }.unwrap();
             assert!(audio.resumed);
-            assert!(!control.is_muted());
+            unsafe extern "C" {
+                fn SDL_GetAudioStreamGain(stream: *mut ffi::UpAudioStream) -> f32;
+            }
+            let gain = |audio: &AudioOutput| unsafe { SDL_GetAudioStreamGain(audio.stream) };
+            assert_eq!(gain(&audio), 1.0);
+            let mut volume = crate::volume::Volume::default();
+            volume.set(35);
+            control.set_volume(volume).unwrap();
+            assert_eq!(gain(&audio), 0.35);
+            volume.toggle();
             let thread_control = control.clone();
-            std::thread::spawn(move || thread_control.set_muted(true))
+            std::thread::spawn(move || thread_control.set_volume(volume))
                 .join()
                 .unwrap()
                 .unwrap();
-            assert!(control.is_muted());
+            assert_eq!(gain(&audio), 0.0);
+            let replacement = unsafe { AudioOutput::create(control.clone()) }.unwrap();
+            assert_eq!(gain(&replacement), 0.0);
             assert!(audio.resumed, "muting must not pause or stall audio");
-            control.set_muted(false).unwrap();
-            assert!(!control.is_muted());
+            volume.toggle();
+            control.set_volume(volume).unwrap();
+            assert_eq!(gain(&audio), 0.35);
+            assert_eq!(gain(&replacement), 0.35);
             assert!(audio.resumed);
         }
         "hls-audio-selection" => {

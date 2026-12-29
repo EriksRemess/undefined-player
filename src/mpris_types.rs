@@ -9,6 +9,7 @@ pub(crate) enum MprisCommand {
     Stop,
     Seek(i64),
     SetPosition(i64),
+    SetVolume(u8),
     NextChapter,
     PreviousChapter,
 }

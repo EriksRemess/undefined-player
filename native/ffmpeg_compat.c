@@ -504,6 +504,60 @@ int up_av_format_find_stream_info(UpAvFormat *format)
     return avformat_find_stream_info(FORMAT(format), NULL);
 }
 
+// Subtitle files are bounded in Rust. Force the requested text demuxer and
+// expose only the supplied bytes, even if they look like another media type.
+struct SubtitleInput {
+    const uint8_t *bytes;
+    size_t remaining;
+};
+
+static int subtitle_read(void *opaque, uint8_t *buffer, int size)
+{
+    struct SubtitleInput *input = opaque;
+    if (!input->remaining)
+        return AVERROR_EOF;
+    size_t count = FFMIN(input->remaining, (size_t) size);
+    memcpy(buffer, input->bytes, count);
+    input->bytes += count;
+    input->remaining -= count;
+    return (int) count;
+}
+
+static void subtitle_close(AVIOContext **io)
+{
+    av_freep(&(*io)->opaque);
+    av_freep(&(*io)->buffer);
+    avio_context_free(io);
+}
+
+int up_av_subtitles_open(UpAvFormat **format, const char *name,
+                         const uint8_t *bytes, size_t length)
+{
+    *format = NULL;
+    const AVInputFormat *demuxer = av_find_input_format(name);
+    if (!demuxer)
+        return AVERROR_DEMUXER_NOT_FOUND;
+    AVFormatContext *native = avformat_alloc_context();
+    struct SubtitleInput *input = av_malloc(sizeof(*input));
+    uint8_t *buffer = av_malloc(4096);
+    AVIOContext *io = native && input && buffer ?
+        avio_alloc_context(buffer, 4096, 0, input, subtitle_read, NULL, NULL) : NULL;
+    if (!io) {
+        av_free(input);
+        av_free(buffer);
+        avformat_free_context(native);
+        return AVERROR(ENOMEM);
+    }
+    *input = (struct SubtitleInput) {bytes, length};
+    native->pb = io;
+    native->flags |= AVFMT_FLAG_CUSTOM_IO;
+    int result = avformat_open_input(&native, NULL, demuxer, NULL);
+    if (result < 0)
+        subtitle_close(&io);
+    *format = (UpAvFormat *) native;
+    return result;
+}
+
 void up_av_format_close(UpAvFormat **format)
 {
     if (!*format)
@@ -516,6 +570,8 @@ void up_av_format_close(UpAvFormat **format)
         hls_input_free(io->opaque);
         av_freep(&io->buffer);
         avio_context_free(&io);
+    } else if (custom_io && io->read_packet == subtitle_read) {
+        subtitle_close(&io);
     } else if (custom_io) {
         buffered_close(&io);
     }

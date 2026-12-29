@@ -8,7 +8,7 @@ void up_native_playback_destroy(UpNativePlayback *playback);
 void up_native_playback_layout(UpNativePlayback *playback, int fill, float corner_radius);
 void up_native_playback_overlay(UpNativePlayback *playback, int visible);
 void up_native_playback_pause(UpNativePlayback *playback, int paused);
-void up_native_playback_mute(UpNativePlayback *playback, int muted);
+void up_native_playback_volume(UpNativePlayback *playback, float gain);
 void up_native_playback_seek(UpNativePlayback *playback, double seconds);
 double up_native_playback_time(UpNativePlayback *playback);
 // 0 loading/seeking, 1 ready, 2 ended, -1 failed.
