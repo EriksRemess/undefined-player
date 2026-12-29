@@ -1,0 +1,80 @@
+.TH UNDEFINED-PLAYER 1 "2026-12-29" "Undefined Player"
+.SH NAME
+undefined-player \- play a local video or network stream on Wayland
+.SH SYNOPSIS
+.B undefined-player
+.RB [ \-\-debug ]
+.RB [ \-\-perf ]
+.RB [ \-\- ]
+.RI [ file-or-URL ]
+.SH DESCRIPTION
+Start without an argument to open the desktop player.
+Choose a file, paste a link or drop a video onto the window.
+During playback, use Ctrl+O to open another file or Ctrl+V to paste a link.
+Press Esc to cancel an open in progress.
+.PP
+The player accepts local files, HTTP and HTTPS URLs, and YouTube links.
+YouTube playback also accepts
+.BI yt: video-id
+and requires
+.B yt-dlp
+on the search path.
+.SH OPTIONS
+.TP
+.B \-\-debug
+Print decoder and platform diagnostics.
+.TP
+.B \-\-perf
+Print playback statistics.
+.TP
+.B \-\-
+Treat the next argument as a source even if it starts with a dash.
+.TP
+.BR \-h ", " \-\-help
+Show command usage and exit.
+.TP
+.BR \-V ", " \-\-version
+Print the version and exit.
+.SH CONTROLS
+.TP
+.B Space
+Pause or resume playback.
+.TP
+.B Left, Right
+Seek backward or forward ten seconds.
+.TP
+.B Up, Down, M
+Raise, lower or mute the volume.
+.TP
+.B Shift+A, Shift+J
+Choose an audio or subtitle track.
+.TP
+.B Shift+S, S
+Load a subtitle file or toggle subtitles.
+.TP
+.B F
+Toggle fullscreen.
+.TP
+.B Enter
+Retry an interrupted stream.
+.TP
+.B Ctrl+Shift+P
+Open the command palette to find more controls.
+.TP
+.B Q
+Quit the player.
+.SH FILES
+.TP
+.I ~/.config/undefined-player/config
+Preferences for rounded corners and audio language.
+An absolute XDG_CONFIG_HOME replaces the ~/.config directory.
+.TP
+.I ~/.local/state/undefined-player/resume
+Playback positions for local files and YouTube videos.
+An absolute XDG_STATE_HOME replaces the ~/.local/state directory.
+.SH EXAMPLES
+.EX
+undefined-player ~/Videos/movie.mkv
+undefined-player 'https://example.com/video.m3u8'
+undefined-player \-\- \-clip.mp4
+.EE

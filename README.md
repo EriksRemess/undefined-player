@@ -7,30 +7,38 @@ HDR, embedded and external subtitles, and keyboard controls.
 
 ### Linux
 
-Debian packages and binary tarballs are available from
+Download the Debian package or binary tarball for your system from
 [GitHub releases](https://github.com/EriksRemess/undefined-player/releases).
+If the release includes `SHA256SUMS`, download it alongside the package and
+run `sha256sum --check --ignore-missing SHA256SUMS` in the same directory.
+
+On Debian or Ubuntu, install the package with its dependencies.
 
 ```sh
 sudo apt install ./undefined-player_*.deb
 ```
 
-For the binary tarball:
+For a per-user install, extract the tarball in a directory containing just
+one version and run its installer.
 
 ```sh
 tar -xzf undefined-player-*-linux-*.tar.gz
-cd undefined-player-*-linux-*
-./install.sh
+./undefined-player-*-linux-*/install.sh
 ```
 
-Requires Wayland, Vulkan, and PipeWire. Debian packages resolve library
-dependencies through `apt`; tarball users need compatible FFmpeg 8+, SDL3,
-libplacebo, Wayland, Pango/Cairo, and GIO libraries.
+The installer uses `~/.local`. The desktop launcher opens that copy directly.
+To run `undefined-player` from a terminal, include `~/.local/bin` in your
+`PATH`. Run the same installer with `--uninstall` to remove it.
+
+Linux playback requires Wayland, Vulkan and PipeWire. Tarball users need
+compatible FFmpeg 8+, SDL3, libplacebo, Wayland, Pango/Cairo and GIO libraries.
 
 ### macOS
 
-Open the DMG and drag **Undefined Player** to **Applications**. Choose a package
-compatible with your processor and macOS version. FFmpeg and the other required
-libraries are bundled.
+[Build the app or DMG locally](DEVELOPMENT.md#macos-packaging-and-signing).
+The release workflow currently publishes Linux packages only. Open the DMG
+and drag **Undefined Player** to **Applications**. The app bundles FFmpeg and
+its other required libraries.
 
 Launch the app to choose a video, or use Finder’s **Open With → Undefined Player**.
 **Command+O** opens another video. The app does not change your default player.

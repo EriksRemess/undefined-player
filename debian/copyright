@@ -16,3 +16,9 @@ License: GPL-3+
  .
  On Debian systems, the complete text of the GNU General Public License version
  3 can be found in /usr/share/common-licenses/GPL-3.
+
+Files: data/lv.apps.undefined-player.metainfo.xml
+Copyright: 2026 Ēriks Remess
+License: CC0-1.0
+ On Debian systems, the complete text of the Creative Commons CC0 1.0
+ Universal license can be found in /usr/share/common-licenses/CC0-1.0.

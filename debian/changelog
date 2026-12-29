@@ -1,3 +1,11 @@
+undefined-player (0.6.7-1) UNRELEASED; urgency=medium
+
+  * Update the package for the desktop launcher, streaming playback, audio
+    track selection and external subtitles.
+  * Ship a manual page and AppStream metadata. Suggest yt-dlp for YouTube.
+
+ -- Ēriks Remess <eriks@remess.lv>  Tue, 29 Dec 2026 14:40:00 +0200
+
 undefined-player (0.1.6-1) unstable; urgency=medium
 
   * Improve Vulkan compatibility, seeking, track information, and playback

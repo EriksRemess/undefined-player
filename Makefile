@@ -4,7 +4,8 @@ CODESIGN_IDENTITY ?= -
 
 BINARY := undefined-player
 DESKTOP_FILE := data/undefined-player.desktop
-ICON_PATH := share/icons/hicolor/scalable/apps/$(BINARY).svg
+METAINFO := data/lv.apps.undefined-player.metainfo.xml
+SOURCE_DATE_EPOCH ?= $(shell git log -1 --format=%ct 2>/dev/null || echo 0)
 VERSION := $(shell awk -F'"' '/^version = / { print $$2; exit }' Cargo.toml)
 ARCH ?= $(shell uname -m)
 TARBALL_NAME := $(BINARY)-$(VERSION)-linux-$(ARCH)
@@ -12,12 +13,12 @@ TARBALL_BINARY ?= target/release/$(BINARY)
 DMG_NAME := $(BINARY)-$(VERSION)-macos-$(ARCH).dmg
 HOST_OS := $(shell uname -s)
 
-.PHONY: all build check check-native check-metal check-upscale app dmg deb tarball install uninstall clean
+.PHONY: all build check check-metadata check-packaging check-native check-metal check-upscale app dmg deb tarball install uninstall clean
 
 all: build
 
 build:
-	$(CARGO) build --release
+	$(CARGO) build --release --locked
 
 app: build
 	python3 packaging/macos/bundle.py --identity "$(CODESIGN_IDENTITY)"
@@ -43,8 +44,13 @@ check: check-native
 	$(CARGO) fmt --check
 	$(CARGO) test
 	$(CARGO) clippy --all-targets -- -D warnings
+
 ifneq ($(HOST_OS),Darwin)
+check: check-metadata
+
+check-metadata:
 	desktop-file-validate $(DESKTOP_FILE)
+	appstreamcli validate --no-net $(METAINFO)
 endif
 
 ifeq ($(HOST_OS),Darwin)
@@ -132,41 +138,51 @@ endif
 deb:
 	dpkg-buildpackage --build=binary --no-sign
 
-tarball: build
-	rm -rf target/dist/$(TARBALL_NAME)
-	install -Dm755 $(TARBALL_BINARY) target/dist/$(TARBALL_NAME)/bin/$(BINARY)
-	install -Dm644 $(DESKTOP_FILE) target/dist/$(TARBALL_NAME)/share/applications/$(BINARY).desktop
-	install -Dm644 data/$(BINARY).svg target/dist/$(TARBALL_NAME)/$(ICON_PATH)
-	install -Dm644 README.md target/dist/$(TARBALL_NAME)/README.md
-	install -m644 USAGE.md CONFIGURATION.md DEVELOPMENT.md target/dist/$(TARBALL_NAME)/
-	install -Dm644 LICENSE target/dist/$(TARBALL_NAME)/LICENSE
-	install -Dm644 debian/copyright target/dist/$(TARBALL_NAME)/COPYRIGHT
-	install -Dm644 packaging/tarball/INSTALL.txt target/dist/$(TARBALL_NAME)/INSTALL.txt
-	install -Dm755 packaging/tarball/install.sh target/dist/$(TARBALL_NAME)/install.sh
-	tar -C target/dist -czf target/dist/$(TARBALL_NAME).tar.gz $(TARBALL_NAME)
-	@echo "Built target/dist/$(TARBALL_NAME).tar.gz"
+ifeq ($(HOST_OS),Darwin)
+check-packaging: dmg
+	plutil -lint "target/dist/Undefined Player.app/Contents/Info.plist"
+	"target/dist/Undefined Player.app/Contents/MacOS/undefined-player" --version
 
 install: build
-ifeq ($(HOST_OS),Darwin)
-	install -d $(DESTDIR)$(PREFIX)/bin
-	install -m755 target/release/$(BINARY) $(DESTDIR)$(PREFIX)/bin/$(BINARY)
-else
-	install -Dm755 target/release/$(BINARY) $(DESTDIR)$(PREFIX)/bin/$(BINARY)
-	install -Dm644 $(DESKTOP_FILE) $(DESTDIR)$(PREFIX)/share/applications/$(BINARY).desktop
-	install -Dm644 data/$(BINARY).svg $(DESTDIR)$(PREFIX)/$(ICON_PATH)
-	@if command -v update-desktop-database >/dev/null 2>&1; then \
-		update-desktop-database $(DESTDIR)$(PREFIX)/share/applications; \
-	fi
-endif
+	install -d "$(DESTDIR)$(PREFIX)/bin"
+	install -m755 target/release/$(BINARY) "$(DESTDIR)$(PREFIX)/bin/$(BINARY)"
 
 uninstall:
-	rm -f $(DESTDIR)$(PREFIX)/bin/$(BINARY)
-ifneq ($(HOST_OS),Darwin)
-	rm -f $(DESTDIR)$(PREFIX)/share/applications/$(BINARY).desktop
-	rm -f $(DESTDIR)$(PREFIX)/$(ICON_PATH)
-	@if command -v update-desktop-database >/dev/null 2>&1; then \
-		update-desktop-database $(DESTDIR)$(PREFIX)/share/applications; \
-	fi
+	rm -f "$(DESTDIR)$(PREFIX)/bin/$(BINARY)"
+else
+install uninstall: export PREFIX := $(PREFIX)
+install uninstall: export DESTDIR := $(DESTDIR)
+
+install: build
+	sh packaging/tarball/install.sh --from-build target/release/$(BINARY)
+
+uninstall:
+	sh packaging/tarball/install.sh --uninstall
+
+tarball check-packaging: export TARBALL_NAME := $(TARBALL_NAME)
+tarball: export TARBALL_BINARY := $(TARBALL_BINARY)
+tarball: export SOURCE_DATE_EPOCH := $(SOURCE_DATE_EPOCH)
+tarball: build
+	@set -eu; umask 022; \
+	name="$$TARBALL_NAME"; \
+	case "$$name" in *[!A-Za-z0-9._+-]*) echo "Invalid archive name" >&2; exit 1;; esac; \
+	case "$$SOURCE_DATE_EPOCH" in ''|*[!0-9]*) echo "Invalid SOURCE_DATE_EPOCH" >&2; exit 1;; esac; \
+	date -u -d "@$$SOURCE_DATE_EPOCH" >/dev/null; \
+	mkdir -p target/dist; \
+	stage=$$(mktemp -d target/dist/tarball.XXXXXX); \
+	trap 'rm -rf "$$stage"' EXIT HUP INT TERM; \
+	dir="$$stage/$$name"; \
+	DESTDIR="$$dir" PREFIX=/ sh packaging/tarball/install.sh --from-build "$$TARBALL_BINARY"; \
+	install -m644 README.md USAGE.md CONFIGURATION.md DEVELOPMENT.md LICENSE packaging/tarball/INSTALL.txt "$$dir/"; \
+	install -m644 debian/copyright "$$dir/COPYRIGHT"; \
+	install -m755 packaging/tarball/install.sh "$$dir/install.sh"; \
+	tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$$SOURCE_DATE_EPOCH" \
+		-czf "$$stage/archive.tar.gz" -C "$$stage" "$$name"; \
+	mv -fT "$$stage/archive.tar.gz" "target/dist/$$name.tar.gz"; \
+	echo "Built target/dist/$$name.tar.gz"
+
+check-packaging: check-metadata tarball
+	sh packaging/tarball/check.sh "$$TARBALL_NAME"
 endif
 
 clean:

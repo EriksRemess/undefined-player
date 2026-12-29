@@ -31,8 +31,12 @@ jobs:
       - name: Check
         run: make check
 
-      - name: Build release binary
-        run: cargo build --release --locked
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Check app bundle and disk image
+        run: make check-packaging
 
   arch-linux:
     runs-on: ubuntu-latest
@@ -42,7 +46,7 @@ jobs:
         run: >-
           pacman -Syu --noconfirm
           base-devel curl pkgconf wayland wayland-protocols vulkan-headers
-          sdl3 libplacebo pango cairo glib2 ffmpeg desktop-file-utils ttf-dejavu
+          sdl3 libplacebo pango cairo glib2 ffmpeg desktop-file-utils appstream ttf-dejavu
 
       - uses: actions/checkout@v6
 
@@ -121,39 +125,52 @@ jobs:
             deb_version="${version}+${short_sha}-1"
           fi
 
+          export DEBFULLNAME="undefined-player CI" DEBEMAIL="noreply@github.com"
           if [ "$(dpkg-parsechangelog --show-field Version)" != "${deb_version}" ]; then
-            DEBFULLNAME="undefined-player CI" DEBEMAIL="noreply@github.com" \
-              dch --newversion "${deb_version}" --distribution unstable \
+            dch --newversion "${deb_version}" --distribution unstable \
               "Automated package build for ${GITHUB_REF_NAME}."
+          elif [ "$(dpkg-parsechangelog --show-field Distribution)" = UNRELEASED ]; then
+            dch --release --distribution unstable ""
           fi
 
-          architecture="$(dpkg --print-architecture)"
           archive_architecture="$(uname -m)"
           {
             echo "artifact_version=${artifact_version}"
-            echo "deb_file=../undefined-player_${deb_version}_${architecture}.deb"
+            echo "deb_version=${deb_version}"
             echo "tarball_file=target/dist/undefined-player-${artifact_version}-linux-${archive_architecture}.tar.gz"
           } >> "${GITHUB_OUTPUT}"
 
       - name: Build and lint package
+        id: deb
         env:
-          DEB_FILE: ${{ steps.package.outputs.deb_file }}
+          DEB_VERSION: ${{ steps.package.outputs.deb_version }}
         run: |
           dpkg-buildpackage --build=binary --no-sign --no-pre-clean
-          lintian --fail-on error "${DEB_FILE}"
+          deb_file="$(awk '$1 ~ /^undefined-player_.*\.deb$/ {print "../" $1}' debian/files)"
+          test -f "${deb_file}"
+          test "$(dpkg-deb --field "${deb_file}" Version)" = "${DEB_VERSION}"
+          lintian --fail-on error "${deb_file}"
+          mkdir -p target/dist
+          package_root="$(mktemp -d target/dist/package.XXXXXX)"
+          dpkg-deb --extract "${deb_file}" "${package_root}"
+          appstreamcli validate-tree --no-net "${package_root}"
+          "${package_root}/usr/bin/undefined-player" --version
+          echo "deb_file=${deb_file}" >> "${GITHUB_OUTPUT}"
 
-      - name: Build binary tarball
+      - name: Build and check binary tarball
         env:
           ARTIFACT_VERSION: ${{ steps.package.outputs.artifact_version }}
-        run: make VERSION="${ARTIFACT_VERSION}" tarball
+        run: make VERSION="${ARTIFACT_VERSION}" check-packaging
 
       - name: Collect release assets
         env:
-          DEB_FILE: ${{ steps.package.outputs.deb_file }}
+          DEB_FILE: ${{ steps.deb.outputs.deb_file }}
           TARBALL_FILE: ${{ steps.package.outputs.tarball_file }}
         run: |
           mkdir release-assets
           cp "${DEB_FILE}" "${TARBALL_FILE}" release-assets/
+          cd release-assets || exit 1
+          sha256sum *.deb *.tar.gz > SHA256SUMS
 
       - name: Upload release assets
         uses: actions/upload-artifact@v7
@@ -183,6 +200,10 @@ jobs:
         with:
           name: undefined-player-packages
           path: release-assets
+
+      - name: Verify downloaded packages
+        working-directory: release-assets
+        run: sha256sum --check SHA256SUMS
 
       - name: Prepare tip release notes
         if: github.ref_type == 'branch'

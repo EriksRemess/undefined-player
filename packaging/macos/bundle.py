@@ -32,17 +32,23 @@ def load_commands(path):
     commands = run("otool", "-l", str(path))
     rpaths = re.findall(r"cmd LC_RPATH\s+cmdsize \d+\s+path (.*?) \(offset", commands)
     versions = re.findall(r"\bminos ([\d.]+)", commands)
-    return rpaths, versions
+    # otool -L also lists LC_ID_DYLIB, which is not a dependency.
+    dependencies = re.findall(
+        r"cmd LC_(?:LOAD|LOAD_WEAK|REEXPORT|LOAD_UPWARD|LAZY_LOAD)_DYLIB\s+"
+        r"cmdsize \d+\s+name (.*?) \(offset", commands)
+    return rpaths, versions, dependencies
+
+
+def expand_path(value, owner, executable):
+    return Path(value.replace("@loader_path", str(owner.parent)).replace(
+        "@executable_path", str(executable.parent)))
 
 
 def resolve_library(name, owner, executable, rpaths):
-    def expand(value):
-        return value.replace("@loader_path", str(owner.parent)).replace(
-            "@executable_path", str(executable.parent))
     if name.startswith("@rpath/"):
-        candidates = [Path(expand(path)) / name.removeprefix("@rpath/") for path in rpaths]
+        candidates = [path / name.removeprefix("@rpath/") for path in rpaths]
     else:
-        candidates = [Path(expand(name))]
+        candidates = [expand_path(name, owner, executable)]
     for candidate in candidates:
         if candidate.is_file():
             return candidate.resolve()
@@ -55,20 +61,19 @@ def copy_libraries(executable, contents):
     copied = {}
     names = {}
     versions = [(14, 0)]
-    pending = [(executable.resolve(), contents / "MacOS/undefined-player")]
+    executable = executable.resolve()
+    pending = [(executable, contents / "MacOS/undefined-player", [])]
     while pending:
-        original, destination = pending.pop()
-        rpaths, minimums = load_commands(original)
+        original, destination, inherited = pending.pop()
+        rpaths, minimums, dependencies = load_commands(original)
+        # Expand @loader_path relative to the image that declared each run path.
+        search = [expand_path(path, original, executable) for path in rpaths] + inherited
         versions.extend(tuple(map(int, version.split("."))) for version in minimums)
         changes = []
-        dependencies = run("otool", "-L", str(original)).splitlines()[1:]
-        for line in dependencies:
-            name = line.strip().split(" (compatibility version", 1)[0]
+        for name in dependencies:
             if system_library(name):
                 continue
-            resolved = resolve_library(name, original, executable, rpaths)
-            if resolved == original:  # dylib's own install name
-                continue
+            resolved = resolve_library(name, original, executable, search)
             if resolved not in copied:
                 basename = resolved.name
                 if basename in names and names[basename] != resolved:
@@ -79,7 +84,7 @@ def copy_libraries(executable, contents):
                     target = frameworks / basename
                     shutil.copy2(resolved, target)
                     target.chmod(0o755)
-                    pending.append((resolved, target))
+                    pending.append((resolved, target, search))
                 copied[resolved] = basename
             prefix = "@loader_path" if destination.parent == frameworks else "@executable_path/../Frameworks"
             changes.extend(["-change", name, f"{prefix}/{copied[resolved]}"])

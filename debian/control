@@ -21,7 +21,8 @@ Build-Depends:
  libswresample-dev (>= 7:8),
  libswscale-dev (>= 7:8),
  libavutil-dev (>= 7:8),
- desktop-file-utils,
+ appstream <!nocheck>,
+ desktop-file-utils <!nocheck>,
  ffmpeg <!nocheck>,
  fonts-dejavu-core <!nocheck>,
 Standards-Version: 4.7.2
@@ -35,8 +36,9 @@ Depends:
  ${shlibs:Depends},
  ${misc:Depends},
 Recommends: pipewire-audio
+Suggests: yt-dlp
 Description: minimal Vulkan-accelerated Wayland video player
- undefined-player decodes video through FFmpeg, presents it through Vulkan and
- libplacebo, and sends audio through SDL3's PipeWire backend. It provides a
- borderless Wayland interface, embedded subtitle support, HDR metadata
- handling, and MPRIS desktop integration.
+ Undefined Player plays local files and network streams with FFmpeg,
+ Vulkan and libplacebo. It supports hardware decoding, HDR, multiple audio
+ tracks, embedded and external subtitles, and MPRIS desktop controls.
+ Audio output uses SDL3 with PipeWire. YouTube links require yt-dlp.

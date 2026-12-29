@@ -32,7 +32,7 @@ sudo apt install build-essential binutils pkg-config \
   wayland-protocols libwayland-dev libvulkan-dev libsdl3-dev libplacebo-dev \
   libpango1.0-dev libcairo2-dev libglib2.0-dev libavformat-dev \
   libavcodec-dev libswresample-dev libswscale-dev libavutil-dev \
-  ffmpeg desktop-file-utils fonts-dejavu-core
+  ffmpeg desktop-file-utils appstream fonts-dejavu-core
 ```
 
 Arch Linux:
@@ -40,7 +40,7 @@ Arch Linux:
 ```sh
 sudo pacman -S --needed base-devel rust pkgconf wayland wayland-protocols \
   vulkan-headers sdl3 libplacebo pango cairo glib2 ffmpeg \
-  desktop-file-utils ttf-dejavu
+  desktop-file-utils appstream ttf-dejavu
 ```
 
 Install the Vulkan driver appropriate for the GPU, then build and run:
@@ -73,9 +73,10 @@ git diff --check
 ```
 
 `make check` runs formatting checks, native tests, Rust tests, strict Clippy
-checks, and Linux desktop-file validation. Playback tests generate fixtures with
-`ffmpeg` (including libx264 and libvpx-vp9) and use dummy SDL drivers. Linux text
-tests require DejaVu fonts. No desktop or GPU is needed for these checks.
+checks, and offline Linux desktop entry and AppStream validation. Playback
+tests generate fixtures with `ffmpeg` (including libx264 and libvpx-vp9)
+and use dummy SDL drivers. Linux text tests require DejaVu fonts. No desktop
+or GPU is needed for these checks.
 
 The ignored `external_network_media_survives_long_pause` test uses `UP_TEST_URL`
 and pauses for `UP_TEST_PAUSE_SECONDS` (600 by default).
@@ -127,8 +128,11 @@ shortcut. Document declarations register an alternate viewer, not a default.
 
 ## Linux packaging
 
-`make install` installs the binary, desktop entry and icon under `~/.local`.
-`make uninstall` removes them. Override `PREFIX` and `DESTDIR` as needed.
+`make install` installs the binary, manual page, desktop entry, icon and
+AppStream metadata under `~/.local`. Use `make uninstall` to remove them.
+Set `PREFIX` for a different install location. Direct installs write the
+absolute path to the executable into the desktop entry. A nonempty
+`DESTDIR` keeps the entry relocatable and skips desktop database updates.
 On macOS, these targets handle only the CLI binary.
 
 Build a Debian package against distribution-provided dependencies:
@@ -136,7 +140,7 @@ Build a Debian package against distribution-provided dependencies:
 ```sh
 sudo apt build-dep .
 make deb
-sudo apt install ../undefined-player_*_amd64.deb
+sudo apt install ../undefined-player_*.deb
 ```
 
 CI uses Ubuntu 26.04 native libraries and Rustup's stable toolchain. With Rust
@@ -152,9 +156,19 @@ enforces the minimum Rust version. Other dependencies must meet `debian/control`
 requirements; use direct Cargo builds for custom source-installed native
 libraries that Debian's package manager cannot resolve.
 
-`make tarball` creates a Linux archive under `target/dist` with a user-local
+`make tarball` creates a Linux archive under `target/dist` with a per-user
 installer. It requires compatible shared libraries on the destination system.
-Do not redistribute builds using FFmpeg’s `--enable-nonfree` configuration.
+GNU tar normalizes ownership, order and timestamps. Set `SOURCE_DATE_EPOCH`
+to override the last commit time. A source tree without Git history uses
+the Unix epoch. Do not redistribute builds using FFmpeg’s `--enable-nonfree`
+configuration.
+
+`make check-packaging` rebuilds and compares the Linux archives, runs the
+packaged binary and validates the installed AppStream data. It tests both
+installers in temporary directories and uses `gio launch` with a stand-in
+executable to check the desktop entry without a display. On macOS the same
+target builds and verifies the app and DMG, checks the plist and runs the
+bundled executable.
 
 ## Rust conventions
 
@@ -285,7 +299,12 @@ read-only rather than downloading a full frame.
 
 ## CI and releases
 
-Pushes to `main` update the `tip` prerelease; `v*` tags create versioned releases.
-Pull requests do not trigger the workflow. CI checks macOS and Arch Linux,
-builds/lints Debian packages on Ubuntu 26.04, and publishes Linux Debian packages
-and tarballs. macOS app/DMG artifacts are not currently published by CI.
+Pushes to `main` update the `tip` prerelease. A release tag must match the
+Cargo version with a leading `v`. Keep the Debian changelog and AppStream
+release history up to date when preparing a version. Pull requests do not
+trigger the workflow.
+
+CI checks the macOS bundle and DMG, tests Arch Linux and builds Debian
+packages and tarballs on Ubuntu 26.04. It verifies the Linux packages
+against `SHA256SUMS` after artifact download and publishes them with the
+checksum file. The macOS artifacts stay local to the build job.

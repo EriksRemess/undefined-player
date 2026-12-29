@@ -1,3 +1,4 @@
 target/release/undefined-player usr/bin
 data/undefined-player.desktop usr/share/applications
 data/undefined-player.svg usr/share/icons/hicolor/scalable/apps
+data/lv.apps.undefined-player.metainfo.xml usr/share/metainfo

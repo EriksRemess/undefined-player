@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>lv.apps.undefined-player</id>
+  <name>Undefined Player</name>
+  <summary>Play local videos and network streams on Wayland</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <developer id="lv.remess">
+    <name>Ēriks Remess</name>
+  </developer>
+  <description>
+    <p>
+      Open a video file, drop it onto the window or paste a link to an HTTP
+      or HLS stream. Undefined Player uses FFmpeg for decoding and Vulkan
+      for video output on Wayland.
+    </p>
+    <p>
+      Pick an audio track, add subtitles and jump between chapters from
+      the keyboard. Use desktop media controls to pause and resume playback.
+      YouTube links require yt-dlp.
+    </p>
+  </description>
+  <launchable type="desktop-id">undefined-player.desktop</launchable>
+  <provides>
+    <binary>undefined-player</binary>
+  </provides>
+  <url type="homepage">https://github.com/EriksRemess/undefined-player</url>
+  <url type="bugtracker">https://github.com/EriksRemess/undefined-player/issues</url>
+  <url type="help">https://github.com/EriksRemess/undefined-player/blob/main/USAGE.md</url>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.6.7" date="2026-12-29">
+      <description><p>Fix building on Linux with Vulkan headers 1.4.370.</p></description>
+    </release>
+  </releases>
+</component>

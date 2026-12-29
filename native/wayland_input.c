@@ -21,6 +21,7 @@ struct UpWaylandInput {
     struct wl_registry *registry;
     struct wl_compositor *compositor;
     struct wl_seat *seat;
+    uint32_t seat_id;
     struct wl_pointer *pointer;
     struct wl_surface *surface;
     struct xdg_toplevel *toplevel;
@@ -175,16 +176,29 @@ static const struct wl_pointer_listener pointer_listener = {
     .axis_relative_direction = pointer_axis_relative_direction,
 };
 
+static void release_pointer(UpWaylandInput *input)
+{
+    if (!input->pointer)
+        return;
+    if (wl_pointer_get_version(input->pointer) >= WL_POINTER_RELEASE_SINCE_VERSION)
+        wl_pointer_release(input->pointer);
+    else
+        wl_pointer_destroy(input->pointer);
+    input->pointer = NULL;
+    input->focused = false;
+    input->last_click_time = 0;
+}
+
 static void seat_capabilities(void *data, struct wl_seat *seat,
                               uint32_t capabilities)
 {
     UpWaylandInput *input = data;
-    if ((capabilities & WL_SEAT_CAPABILITY_POINTER) && !input->pointer) {
+    if (!(capabilities & WL_SEAT_CAPABILITY_POINTER)) {
+        release_pointer(input);
+    } else if (!input->pointer) {
         input->pointer = wl_seat_get_pointer(seat);
-        wl_pointer_add_listener(input->pointer, &pointer_listener, input);
-    } else if (!(capabilities & WL_SEAT_CAPABILITY_POINTER) && input->pointer) {
-        wl_pointer_destroy(input->pointer);
-        input->pointer = NULL;
+        if (input->pointer)
+            wl_pointer_add_listener(input->pointer, &pointer_listener, input);
     }
 }
 
@@ -209,14 +223,33 @@ static void registry_global(void *data, struct wl_registry *registry,
         const uint32_t supported = version < 9 ? version : 9;
         input->seat = wl_registry_bind(registry, name, &wl_seat_interface,
                                        supported);
-        wl_seat_add_listener(input->seat, &seat_listener, input);
+        if (input->seat) {
+            input->seat_id = name;
+            wl_seat_add_listener(input->seat, &seat_listener, input);
+        }
     }
+}
+
+static void release_seat(UpWaylandInput *input)
+{
+    release_pointer(input);
+    if (!input->seat)
+        return;
+    if (wl_seat_get_version(input->seat) >= WL_SEAT_RELEASE_SINCE_VERSION)
+        wl_seat_release(input->seat);
+    else
+        wl_seat_destroy(input->seat);
+    input->seat = NULL;
+    input->seat_id = 0;
 }
 
 static void registry_remove(void *data, struct wl_registry *registry,
                             uint32_t name)
 {
-    (void) data; (void) registry; (void) name;
+    (void) registry;
+    UpWaylandInput *input = data;
+    if (name == input->seat_id)
+        release_seat(input);
 }
 
 static const struct wl_registry_listener registry_listener = {
@@ -245,12 +278,13 @@ UpWaylandInput *up_wayland_input_create(void *window_pointer)
     }
 
     input->registry = wl_display_get_registry(input->display);
-    wl_registry_add_listener(input->registry, &registry_listener, input);
-    if (wl_display_roundtrip(input->display) < 0 ||
-        wl_display_roundtrip(input->display) < 0 || !input->seat ||
-        !input->pointer || !input->compositor) {
+    // Input regions work on keyboard-only seats. A pointer can appear later.
+    if (!input->registry ||
+        wl_registry_add_listener(input->registry, &registry_listener, input) < 0 ||
+        wl_display_roundtrip(input->display) < 0 ||
+        wl_display_roundtrip(input->display) < 0 || !input->compositor) {
         snprintf(input->error, sizeof(input->error),
-                 "could not initialize the Wayland pointer drag bridge");
+                 "could not initialize Wayland window input");
         return input;
     }
     input->ready = true;
@@ -299,10 +333,7 @@ void up_wayland_input_destroy(UpWaylandInput *input)
 {
     if (!input)
         return;
-    if (input->pointer)
-        wl_pointer_destroy(input->pointer);
-    if (input->seat)
-        wl_seat_destroy(input->seat);
+    release_seat(input);
     if (input->registry)
         wl_registry_destroy(input->registry);
     if (input->compositor)

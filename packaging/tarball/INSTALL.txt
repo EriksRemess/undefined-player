@@ -1,14 +1,25 @@
 undefined-player binary tarball
 ================================
 
-Run the player directly from bin/undefined-player, or install it for the
-current user with:
+Run bin/undefined-player directly or install it under ~/.local with
 
     ./install.sh
 
-Set PREFIX to install somewhere other than ~/.local:
+The desktop launcher opens this installation directly. Add ~/.local/bin
+to PATH for the command-line player. Run man undefined-player for help.
 
-    PREFIX=/opt/undefined-player ./install.sh
+To remove the installed files, run
+
+    ./install.sh --uninstall
+
+Set PREFIX for a custom location. Use the same prefix when removing it.
+
+    PREFIX="$HOME/my apps" ./install.sh
+    PREFIX="$HOME/my apps" ./install.sh --uninstall
+
+For a custom prefix, include its share directory in XDG_DATA_DIRS so
+your desktop finds the launcher. Set DESTDIR to stage a relocatable
+package without updating the desktop database.
 
 This tarball is dynamically linked. It does not install or bundle FFmpeg,
 SDL3, libplacebo, Wayland, Vulkan, Pango, Cairo, GLib, PipeWire, or a Vulkan
