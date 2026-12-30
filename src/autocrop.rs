@@ -28,11 +28,46 @@ fn detect(
     black: u8,
     pixel: impl Fn(usize, usize) -> u8,
 ) -> Option<Crop> {
+    let bounds = content_bounds(
+        width,
+        height,
+        |y| (0..64).any(|i| pixel(i * (width - 1) / 63, y) > black),
+        |x| (0..64).any(|i| pixel(x, i * (height - 1) / 63) > black),
+    )?;
+    let Bounds {
+        left,
+        top,
+        right,
+        bottom,
+    } = bounds;
+    let bright = (0..16)
+        .flat_map(|y| (0..16).map(move |x| (x, y)))
+        .filter(|&(x, y)| {
+            pixel(
+                left + x * (right - left - 1) / 15,
+                top + y * (bottom - top - 1) / 15,
+            ) > black.saturating_add(16)
+        })
+        .count();
+    finish_crop(width, height, bounds, bright)
+}
+
+struct Bounds {
+    left: usize,
+    top: usize,
+    right: usize,
+    bottom: usize,
+}
+
+fn content_bounds(
+    width: usize,
+    height: usize,
+    row_has_content: impl Fn(usize) -> bool,
+    column_has_content: impl Fn(usize) -> bool,
+) -> Option<Bounds> {
     if width < 16 || height < 16 {
         return None;
     }
-    let row_has_content = |y| (0..64).any(|i| pixel(i * (width - 1) / 63, y) > black);
-    let column_has_content = |x| (0..64).any(|i| pixel(x, i * (height - 1) / 63) > black);
     let top = (0..height).find(|&y| row_has_content(y))?;
     let bottom = (top..height).rfind(|&y| row_has_content(y))? + 1;
     let left = (0..width).find(|&x| column_has_content(x))?;
@@ -47,15 +82,21 @@ fn detect(
     if content_area * 5 < frame_area || (content_width < width / 2 && content_height < height / 2) {
         return None;
     }
-    let bright = (0..16)
-        .flat_map(|y| (0..16).map(move |x| (x, y)))
-        .filter(|&(x, y)| {
-            pixel(
-                left + x * (right - left - 1) / 15,
-                top + y * (bottom - top - 1) / 15,
-            ) > black.saturating_add(16)
-        })
-        .count();
+    Some(Bounds {
+        left,
+        top,
+        right,
+        bottom,
+    })
+}
+
+fn finish_crop(width: usize, height: usize, bounds: Bounds, bright: usize) -> Option<Crop> {
+    let Bounds {
+        left,
+        top,
+        right,
+        bottom,
+    } = bounds;
     if bright < 32 {
         return None;
     }
@@ -76,6 +117,70 @@ fn detect(
             (bottom + 1) & !1
         } as i32,
     })
+}
+
+#[cfg(target_os = "linux")]
+fn vulkan_crop(frame: &VideoFrame) -> Result<Option<Crop>, ()> {
+    // Two GPU round trips can cost more than a full transfer through 1440p.
+    let (w, h) = frame.dimensions();
+    if !(16..=32768).contains(&w)
+        || !(16..=32768).contains(&h)
+        || w * h <= 2560 * 1440
+        || unsafe { ffi::up_av_frame_is_hardware(frame.as_ptr()) } == 0
+    {
+        return Err(());
+    }
+    let (width, height) = (w as usize, h as usize);
+    let stride = width.max(height);
+    let mut edges = vec![0; 2 * stride];
+    let mut full_range = 0;
+    // SAFETY: the worker owns the frame reference. The adapter checks the
+    // output capacity and finishes the download before returning.
+    if unsafe {
+        ffi::up_vulkan_crop_edges(
+            frame.as_ptr(),
+            edges.as_mut_ptr(),
+            edges.len(),
+            &mut full_range,
+        )
+    } == 0
+    {
+        return Err(());
+    }
+    let black = if full_range != 0 { 8 } else { 24 };
+    let Some(bounds) = content_bounds(
+        width,
+        height,
+        |y| edges[stride + y] > black,
+        |x| edges[x] > black,
+    ) else {
+        return Ok(None);
+    };
+    let mut grid = [0; 256];
+    // SAFETY: bounds are within the same frame and grid holds 16x16 bytes.
+    if unsafe {
+        ffi::up_vulkan_crop_grid(
+            frame.as_ptr(),
+            bounds.left as i32,
+            bounds.top as i32,
+            (bounds.right - bounds.left) as i32,
+            (bounds.bottom - bounds.top) as i32,
+            grid.as_mut_ptr(),
+        )
+    } == 0
+    {
+        return Err(());
+    }
+    let bright = grid.iter().filter(|&&y| y > black + 16).count();
+    Ok(finish_crop(width, height, bounds, bright))
+}
+
+fn frame_crop(frame: &VideoFrame) -> Result<Option<Crop>, ()> {
+    #[cfg(target_os = "linux")]
+    if let Ok(crop) = vulkan_crop(frame) {
+        return Ok(crop);
+    }
+    Luma::new(frame).map(|luma| luma.detect()).ok_or(())
 }
 
 fn union(a: Crop, b: Crop) -> Crop {
@@ -161,7 +266,7 @@ impl Worker {
             .name("autocrop".into())
             .spawn(move || {
                 while let Ok(probe) = probes.recv() {
-                    let crop = Luma::new(&probe.frame).map(|luma| luma.detect()).ok_or(());
+                    let crop = frame_crop(&probe.frame);
                     if results
                         .send(Answer {
                             generation: probe.generation,

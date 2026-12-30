@@ -17,6 +17,9 @@
 #include <libavutil/hwcontext_vulkan.h>
 #include <libavutil/mem.h>
 
+#include "vulkan_decode.h"
+#include "vulkan_luma.h"
+
 #if LIBAVUTIL_VERSION_MAJOR < 60
 #error "undefined-player requires FFmpeg 8 or newer development headers"
 #endif
@@ -49,7 +52,7 @@ struct UpVideoRenderer {
     uint64_t text_subtitle_serial;
     bool text_subtitle_visible;
 
-    AVBufferRef *hw_device;
+    UpVulkanDevice device;
     PFN_vkGetInstanceProcAddr get_proc_addr;
     VkInstance instance;
     VkSurfaceKHR surface;
@@ -369,9 +372,8 @@ static void hwctx_unlock_queue(void *private_data, uint32_t family, uint32_t ind
 #endif
 }
 
-UpVideoRenderer *up_video_renderer_create(void *window_pointer)
+static UpVideoRenderer *create_vulkan_device(bool windowed)
 {
-    SDL_Window *window = window_pointer;
     UpVideoRenderer *renderer = av_mallocz(sizeof(*renderer));
     AVDictionary *options = NULL;
     uint32_t instance_count = 0;
@@ -392,8 +394,8 @@ UpVideoRenderer *up_video_renderer_create(void *window_pointer)
         return renderer;
     }
 
-    instance_extensions = SDL_Vulkan_GetInstanceExtensions(&instance_count);
-    if (!instance_extensions) {
+    instance_extensions = windowed ? SDL_Vulkan_GetInstanceExtensions(&instance_count) : NULL;
+    if (windowed && !instance_extensions) {
         set_error(renderer, SDL_GetError());
         return renderer;
     }
@@ -402,7 +404,7 @@ UpVideoRenderer *up_video_renderer_create(void *window_pointer)
                                     NULL, 0, NULL, NULL, NULL);
     device_list = join_extensions(pl_vulkan_recommended_extensions,
                                   pl_vulkan_num_recommended_extensions,
-                                  NULL, 0, VK_KHR_SWAPCHAIN_EXTENSION_NAME,
+                                  NULL, 0, windowed ? VK_KHR_SWAPCHAIN_EXTENSION_NAME : NULL,
                                   "VK_KHR_portability_subset",
                                   VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME);
     if (!instance_list || !device_list) {
@@ -420,7 +422,7 @@ UpVideoRenderer *up_video_renderer_create(void *window_pointer)
     const char *vulkan_device = getenv("UP_VULKAN_DEVICE");
     if (vulkan_device && !*vulkan_device)
         vulkan_device = NULL;
-    ret = av_hwdevice_ctx_create(&renderer->hw_device,
+    ret = av_hwdevice_ctx_create(&renderer->device.ref,
                                  AV_HWDEVICE_TYPE_VULKAN,
                                  vulkan_device, options, 0);
     av_dict_free(&options);
@@ -429,11 +431,10 @@ UpVideoRenderer *up_video_renderer_create(void *window_pointer)
         goto fail;
     }
 
-    AVHWDeviceContext *device = (AVHWDeviceContext *) renderer->hw_device->data;
+    AVHWDeviceContext *device = (AVHWDeviceContext *) renderer->device.ref->data;
     AVVulkanDeviceContext *vulkan = device->hwctx;
-    PFN_vkGetInstanceProcAddr sdl_get_proc_addr =
-        (PFN_vkGetInstanceProcAddr) SDL_Vulkan_GetVkGetInstanceProcAddr();
-    if (!sdl_get_proc_addr || vulkan->get_proc_addr != sdl_get_proc_addr) {
+    if (!vulkan->get_proc_addr || (windowed && vulkan->get_proc_addr !=
+        (PFN_vkGetInstanceProcAddr) SDL_Vulkan_GetVkGetInstanceProcAddr())) {
         set_error(renderer,
                   "FFmpeg and SDL loaded different Vulkan implementations");
         goto fail;
@@ -513,10 +514,26 @@ UpVideoRenderer *up_video_renderer_create(void *window_pointer)
         goto fail;
     }
 
+    renderer->device.sampler = sampler_create(renderer->vulkan->gpu);
+    return renderer;
+
+fail:
+    av_free(instance_list);
+    av_free(device_list);
+    av_dict_free(&options);
+    return renderer;
+}
+
+UpVideoRenderer *up_video_renderer_create(void *window)
+{
+    UpVideoRenderer *renderer = create_vulkan_device(true);
+    if (!renderer || !renderer->vulkan)
+        return renderer;
+
     if (!SDL_Vulkan_CreateSurface(window, renderer->instance, NULL,
                                   &renderer->surface)) {
         set_error(renderer, SDL_GetError());
-        goto fail;
+        return renderer;
     }
 
     renderer->swapchain = pl_vulkan_create_swapchain(
@@ -527,14 +544,14 @@ UpVideoRenderer *up_video_renderer_create(void *window_pointer)
             .swapchain_depth = 3));
     if (!renderer->swapchain) {
         set_error(renderer, "libplacebo could not create the Wayland swapchain");
-        goto fail;
+        return renderer;
     }
 
     renderer->renderer = pl_renderer_create(renderer->log,
                                              renderer->vulkan->gpu);
     if (!renderer->renderer) {
         set_error(renderer, "libplacebo could not create the renderer");
-        goto fail;
+        return renderer;
     }
 
     pl_fmt mask_format = pl_find_fmt(renderer->vulkan->gpu, PL_FMT_UNORM, 1,
@@ -546,15 +563,9 @@ UpVideoRenderer *up_video_renderer_create(void *window_pointer)
               pl_tex_params(.w = 1, .h = 1, .format = mask_format,
                             .sampleable = true, .initial_data = &white)))) {
         set_error(renderer, "could not create Vulkan overlay textures");
-        goto fail;
+        return renderer;
     }
 
-    return renderer;
-
-fail:
-    av_free(instance_list);
-    av_free(device_list);
-    av_dict_free(&options);
     return renderer;
 }
 
@@ -565,9 +576,7 @@ int up_video_renderer_ready(const UpVideoRenderer *renderer)
 
 void *up_video_renderer_device(UpVideoRenderer *renderer)
 {
-    if (!renderer || !renderer->renderer)
-        return NULL;
-    return renderer->hw_device;
+    return renderer && renderer->vulkan ? &renderer->device : NULL;
 }
 
 static pl_rect2df fitted_video_rect(const struct pl_frame *image,
@@ -626,7 +635,8 @@ static pl_rect2df bitmap_subtitle_rect(const struct pl_frame *image,
 static bool compatible_reference(const AVFrame *frame, const AVFrame *reference)
 {
     return reference && frame->width == reference->width &&
-           frame->height == reference->height && frame->format == reference->format;
+           frame->height == reference->height && frame->format == reference->format &&
+           (frame->format != AV_PIX_FMT_VULKAN || frame_image(frame) != frame_image(reference));
 }
 
 static bool compatible_mapped_reference(const struct pl_frame *image,
@@ -723,10 +733,13 @@ int up_video_renderer_display(UpVideoRenderer *renderer, void *frame_pointer,
         !upload_overlay_image(renderer, 1, &overlay->title))
         return -1;
 
+    sampler_display(renderer->device.sampler, frame, field ? previous_pointer : NULL,
+                    field ? next_pointer : NULL);
     if (!pl_map_avframe_ex(renderer->vulkan->gpu, &image,
                            pl_avframe_params(
                                .frame = frame,
                                .tex = renderer->textures))) {
+        sampler_display(renderer->device.sampler, NULL, NULL, NULL);
         set_error(renderer, "libplacebo could not map the decoded video frame");
         return -1;
     }
@@ -735,7 +748,8 @@ int up_video_renderer_display(UpVideoRenderer *renderer, void *frame_pointer,
     // must never overwrite the current frame or the other temporal reference.
     if (field) {
         for (int i = 0; i < 2; i++) {
-            if (!compatible_reference(frame, reference_frames[i]))
+            if (!compatible_reference(frame, reference_frames[i]) ||
+                (mapped_references[0] && !compatible_reference(reference_frames[0], reference_frames[i])))
                 continue;
             if (!pl_map_avframe_ex(renderer->vulkan->gpu, &references[i],
                                    pl_avframe_params(.frame = reference_frames[i],
@@ -966,7 +980,6 @@ int up_video_renderer_display(UpVideoRenderer *renderer, void *frame_pointer,
         set_error(renderer, "libplacebo failed to submit the video frame");
         goto out;
     }
-    pl_swapchain_swap_buffers(renderer->swapchain);
     ret = corner_radius > 0.0f && !corner_supported ? 1 : 0;
 
 out:
@@ -975,6 +988,9 @@ out:
             pl_unmap_avframe(renderer->vulkan->gpu, &references[i]);
     }
     pl_unmap_avframe(renderer->vulkan->gpu, &image);
+    sampler_display(renderer->device.sampler, NULL, NULL, NULL);
+    if (ret >= 0)
+        pl_swapchain_swap_buffers(renderer->swapchain);
     return ret;
 }
 
@@ -998,6 +1014,7 @@ void up_video_renderer_destroy(UpVideoRenderer *renderer)
         return;
 
     if (renderer->vulkan) {
+        sampler_destroy(renderer->device.sampler);
         for (size_t i = 0; i < 4; i++)
             pl_tex_destroy(renderer->vulkan->gpu, &renderer->textures[i]);
         for (size_t r = 0; r < 2; r++) {
@@ -1017,7 +1034,7 @@ void up_video_renderer_destroy(UpVideoRenderer *renderer)
     }
     if (renderer->surface)
         SDL_Vulkan_DestroySurface(renderer->instance, renderer->surface, NULL);
-    av_buffer_unref(&renderer->hw_device);
+    av_buffer_unref(&renderer->device.ref);
     pl_log_destroy(&renderer->log);
     av_free(renderer);
 }

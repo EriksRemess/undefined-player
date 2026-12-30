@@ -13,7 +13,7 @@ TARBALL_BINARY ?= target/release/$(BINARY)
 DMG_NAME := $(BINARY)-$(VERSION)-macos-$(ARCH).dmg
 HOST_OS := $(shell uname -s)
 
-.PHONY: all build check check-metadata check-packaging check-native check-metal check-upscale app dmg deb tarball install uninstall clean
+.PHONY: all build check check-metadata check-packaging check-native check-vulkan check-metal check-upscale app dmg deb tarball install uninstall clean
 
 all: build
 
@@ -125,11 +125,43 @@ check-metal: target/tests/video-renderer target/tests/playback-macos target/test
 check-upscale: target/tests/video-upscaler
 	target/tests/video-upscaler --apple-ml
 else
+VULKAN_TESTS ?= h264 hevc10 vp9 av1
+VULKAN_FFMPEG := libavformat libavcodec libavutil libswscale libswresample
+ifdef FFMPEG_DIR
+VULKAN_FLAGS = -I"$(FFMPEG_DIR)"
+VULKAN_LIBS = $(foreach lib,$(VULKAN_FFMPEG),-L"$(FFMPEG_DIR)/$(lib)" \
+	-Wl,-rpath,"$(FFMPEG_DIR)/$(lib)" -l$(lib:lib%=%))
+else
+VULKAN_FLAGS = $(shell pkg-config --cflags $(VULKAN_FFMPEG))
+VULKAN_LIBS = $(shell pkg-config --libs $(VULKAN_FFMPEG))
+endif
+
+# Rebuild when switching FFMPEG_DIR or PKG_CONFIG_PATH between test runs.
+.PHONY: target/tests/vulkan
+target/tests/vulkan: native/vulkan_tests.c native/ffmpeg_compat.c
+	mkdir -p target/tests
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
+		$(VULKAN_FLAGS) $(shell pkg-config --cflags libplacebo sdl3 pangocairo glib-2.0) \
+		$^ -o $@ $(VULKAN_LIBS) \
+		$(shell pkg-config --libs libplacebo sdl3 pangocairo glib-2.0) -lm -Wl,--gc-sections
+
+target/tests/h264.mkv: encoder = libx264 -preset veryfast
+target/tests/hevc10.mkv: encoder = libx265 -preset ultrafast -pix_fmt yuv420p10le -x265-params pools=2:log-level=error
+target/tests/vp9.mkv: encoder = libvpx-vp9 -deadline realtime -cpu-used 7
+target/tests/av1.mkv: encoder = libaom-av1 -cpu-used 8
+target/tests/h264.mkv target/tests/hevc10.mkv target/tests/vp9.mkv target/tests/av1.mkv: Makefile
+	mkdir -p target/tests
+	ffmpeg -nostdin -v error -f lavfi -i testsrc2=size=480x270:rate=24 \
+		-vf pad=544:318:32:24:black -frames:v 12 -threads 2 -c:v $(encoder) -y $@
+
+check-vulkan: target/tests/vulkan $(VULKAN_TESTS:%=target/tests/%.mkv)
+	$^
+
 check-native:
 	mkdir -p target/tests
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
 		$(shell pkg-config --cflags libplacebo sdl3 pangocairo) \
-		$(if $(FFMPEG_DIR),-I"$(FFMPEG_DIR)",$(shell pkg-config --cflags libavutil)) \
+		$(if $(FFMPEG_DIR),-I"$(FFMPEG_DIR)",$(shell pkg-config --cflags libavcodec libavutil)) \
 		native/video_renderer_tests.c -o target/tests/video-renderer \
 		$(shell pkg-config --libs libplacebo sdl3 pangocairo) -lm -Wl,--gc-sections
 	target/tests/video-renderer

@@ -140,6 +140,8 @@ impl VideoFrame {
     /// `frame` must be a live reference allocated by the native frame adapter.
     /// Ownership of that reference is transferred here: callers must neither
     /// free it nor mutate it through aliases. Backing buffers may be refcounted.
+    /// The renderer must outlive Vulkan frames and their clones because they
+    /// borrow its synchronized luma sampler.
     pub(crate) unsafe fn from_raw(frame: *mut ffi::UpAvFrame, pts: f64, duration: f64) -> Self {
         Self {
             frame,

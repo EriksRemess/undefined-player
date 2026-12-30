@@ -764,6 +764,24 @@ pub struct UpVideoCrop {
     pub right: i32,
     pub bottom: i32,
 }
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    pub fn up_vulkan_crop_edges(
+        frame: *const UpAvFrame,
+        edges: *mut u8,
+        size: usize,
+        full_range: *mut i32,
+    ) -> i32;
+    pub fn up_vulkan_crop_grid(
+        frame: *const UpAvFrame,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        grid: *mut u8,
+    ) -> i32;
+    pub fn up_vulkan_field_samples(frame: *const UpAvFrame, pixels: *mut u8) -> i32;
+}
 unsafe extern "C" {
     pub fn up_av_frame_field(frame: *const UpAvFrame) -> i32;
     pub fn up_av_frame_dimensions(frame: *const UpAvFrame, width: *mut i32, height: *mut i32);

@@ -13,6 +13,27 @@ struct Sample {
 
 impl Sample {
     fn new(frame: &VideoFrame) -> Option<Self> {
+        let hardware = unsafe { ffi::up_av_frame_is_hardware(frame.as_ptr()) } != 0;
+        if hardware && unsafe { ffi::up_av_frame_field(frame.as_ptr()) } == 0 {
+            return None;
+        }
+        let dimensions = frame.dimensions();
+        #[cfg(target_os = "linux")]
+        if hardware && i64::from(dimensions.0) * i64::from(dimensions.1) >= 1280 * 720 {
+            let mut pixels = vec![[0u8; 4]; 128 * 128];
+            // SAFETY: the shader emits 128x128 groups of four adjacent rows
+            // in the same order as the scalar loop below. No pointer escapes.
+            if unsafe { ffi::up_vulkan_field_samples(frame.as_ptr(), pixels.as_mut_ptr().cast()) }
+                != 0
+            {
+                return Some(Self {
+                    pixels,
+                    dimensions,
+                    pts: frame.pts,
+                    duration: frame.duration,
+                });
+            }
+        }
         let luma = Luma::new(frame)?;
         let (width, height) = (luma.0.width as usize, luma.0.height as usize);
         if width < 8 || height < 8 {
@@ -31,7 +52,7 @@ impl Sample {
         }
         Some(Self {
             pixels,
-            dimensions: frame.dimensions(),
+            dimensions,
             pts: frame.pts,
             duration: frame.duration,
         })
@@ -79,14 +100,6 @@ pub(crate) struct Detector {
 
 impl Detector {
     pub(crate) fn analyze(&mut self, frame: &VideoFrame) -> Option<i32> {
-        // Preserve the fast path for progressive hardware video. Only flagged
-        // interlaced hardware frames need readback, on the decode worker.
-        if unsafe { ffi::up_av_frame_is_hardware(frame.as_ptr()) } != 0
-            && unsafe { ffi::up_av_frame_field(frame.as_ptr()) } == 0
-        {
-            *self = Self::default();
-            return None;
-        }
         let Some(sample) = Sample::new(frame) else {
             *self = Self::default();
             return None;

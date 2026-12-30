@@ -16,6 +16,75 @@ static void draw_layout(cairo_t *context, PangoLayout *layout)
 #undef pango_cairo_show_layout
 #include <assert.h>
 
+static VkResult profile_result;
+static int profile_queries;
+
+static VKAPI_ATTR VkResult VKAPI_CALL query_profile(VkPhysicalDevice device,
+    const VkVideoProfileInfoKHR *profile, VkVideoCapabilitiesKHR *caps)
+{
+    (void) device;
+    ++profile_queries;
+    assert(profile->videoCodecOperation == VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR);
+    const VkVideoDecodeH264ProfileInfoKHR *h264 = profile->pNext;
+    assert(h264->sType == VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_PROFILE_INFO_KHR);
+    assert(h264->stdProfileIdc == STD_VIDEO_H264_PROFILE_IDC_BASELINE);
+    assert(profile->lumaBitDepth == VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR);
+    const VkVideoDecodeCapabilitiesKHR *decode = caps->pNext;
+    const VkVideoDecodeH264CapabilitiesKHR *codec = decode->pNext;
+    assert(codec->sType == VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_CAPABILITIES_KHR);
+    caps->maxCodedExtent = (VkExtent2D){4096, 4096};
+    return profile_result;
+}
+
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL lookup_profile(VkInstance instance, const char *name)
+{
+    (void) instance;
+    assert(!strcmp(name, "vkGetPhysicalDeviceVideoCapabilitiesKHR"));
+    return (PFN_vkVoidFunction) query_profile;
+}
+
+static void decode_capabilities(void)
+{
+    const char *extensions[] = {VK_KHR_VIDEO_DECODE_H264_EXTENSION_NAME};
+    AVVulkanDeviceContext vk = {
+        .enabled_dev_extensions = extensions, .nb_enabled_dev_extensions = 1,
+        .get_proc_addr = lookup_profile,
+        .nb_qf = 2,
+        .qf = {
+            {.num = 1, .flags = VK_QUEUE_VIDEO_DECODE_BIT_KHR,
+             .video_caps = VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR},
+            {.num = 1, .flags = VK_QUEUE_TRANSFER_BIT},
+        },
+    };
+    AVCodecParameters par = {
+        .codec_id = AV_CODEC_ID_H264, .profile = AV_PROFILE_H264_CONSTRAINED_BASELINE,
+        .field_order = AV_FIELD_PROGRESSIVE, .format = AV_PIX_FMT_YUV420P,
+        .width = 1920, .height = 1080,
+    };
+    assert(!vulkan_can_decode(&vk, &par));
+    vk.qf[1].flags = VK_QUEUE_VIDEO_DECODE_BIT_KHR;
+    vk.qf[1].video_caps = VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR;
+    vk.nb_enabled_dev_extensions = 0;
+    assert(!vulkan_can_decode(&vk, &par));
+    vk.nb_enabled_dev_extensions = 1;
+    assert(!profile_queries);
+    assert(vulkan_can_decode(&vk, &par));
+    assert(profile_queries == 1);
+    par.width = 4097;
+    assert(!vulkan_can_decode(&vk, &par));
+    par.width = 1920;
+    profile_result = VK_ERROR_OUT_OF_HOST_MEMORY;
+    assert(vulkan_can_decode(&vk, &par));
+    profile_result = VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
+    assert(!vulkan_can_decode(&vk, &par));
+    par.format = AV_PIX_FMT_NONE;
+    assert(vulkan_can_decode(&vk, &par));
+    par.format = AV_PIX_FMT_YUV420P;
+    par.profile = AV_PROFILE_UNKNOWN;
+    assert(vulkan_can_decode(&vk, &par));
+    assert(profile_queries == 4);
+}
+
 static void invisible_subtitles(void)
 {
     UpVideoRenderer renderer = {.text_subtitle_visible = true};
@@ -101,6 +170,16 @@ static void deinterlacing(void)
     reference.format = AV_PIX_FMT_YUV420P10LE;
     assert(!compatible_reference(&frame, &reference));
     assert(!compatible_reference(&frame, NULL));
+
+    // A repeated picture can have a new timestamp and still share its VkImage.
+    AVVkFrame a = {.img = {(VkImage) (uintptr_t) 1}}, b = a;
+    frame.format = AV_PIX_FMT_VULKAN;
+    frame.data[0] = (uint8_t *) &a;
+    reference = frame;
+    reference.data[0] = (uint8_t *) &b;
+    assert(!compatible_reference(&frame, &reference));
+    b.img[0] = (VkImage) (uintptr_t) 2;
+    assert(compatible_reference(&frame, &reference));
 }
 
 static void deinterlacing_reference_layout_changes(void)
@@ -189,6 +268,7 @@ int main(void)
     cropped.crop = (pl_rect2df) {.x1 = 1920,.y1 = 1080};
     apply_video_crop(&cropped,1920,1080,&crop);
     assert(cropped.crop.y0 == 0 && cropped.crop.y1 == 1080);
+    decode_capabilities();
     deinterlacing();
     deinterlacing_reference_layout_changes();
     invisible_subtitles();

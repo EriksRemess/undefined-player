@@ -122,6 +122,8 @@ fn main() {
     println!("cargo:rerun-if-changed=native/text_raster.c");
     println!("cargo:rerun-if-changed=native/text_raster.h");
     println!("cargo:rerun-if-changed=native/video_renderer.c");
+    println!("cargo:rerun-if-changed=native/vulkan_decode.h");
+    println!("cargo:rerun-if-changed=native/vulkan_luma.h");
     println!("cargo:rerun-if-changed=native/video_renderer.h");
     println!("cargo:rerun-if-changed=native/ffmpeg_compat.c");
     println!("cargo:rerun-if-changed=native/ffmpeg_compat.h");

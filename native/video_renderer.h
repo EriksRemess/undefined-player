@@ -39,7 +39,7 @@ typedef struct UpOverlayFrame {
 
 UpVideoRenderer *up_video_renderer_create(void *window);
 int up_video_renderer_ready(const UpVideoRenderer *renderer);
-// Optional borrowed FFmpeg hardware device. NULL selects software decoding.
+// Borrowed decoder device for up_av_decoder_open. NULL selects software decoding.
 void *up_video_renderer_device(UpVideoRenderer *renderer);
 #ifdef __APPLE__
 // The renderer owns the returned playback object; callers borrow it on the main thread.

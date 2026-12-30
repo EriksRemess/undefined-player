@@ -85,6 +85,17 @@ end of a stream. Run `cargo test stalled_open_can_be_replaced -- --ignored`
 to check cancellation against an HTTP server that accepts a connection and
 never sends a response. Both tests use temporary loopback ports.
 
+On Linux, `make check-vulkan` exercises the player's FFmpeg decoder and
+libplacebo shaders on a Vulkan Video GPU without a window. The fixtures need
+FFmpeg with libx264, libx265, libvpx-vp9 and libaom-av1. Each selected codec
+must produce Vulkan frames. The check compares visible YUV samples, timestamps,
+crop and field samples with software decoding. This example selects three
+codecs and the first GPU.
+
+```sh
+UP_VULKAN_DEVICE=0 make check-vulkan VULKAN_TESTS="h264 hevc10 vp9"
+```
+
 On a Mac with a desktop and supported GPU:
 
 ```sh
@@ -203,7 +214,11 @@ bundled executable.
 
 Linux uses `native/video_renderer.c` with Vulkan/libplacebo. macOS uses
 `native/video_renderer_macos.c` with SDL/Metal and optional VideoToolbox decoding.
-Unsupported hardware decode falls back to software.
+Linux checks Vulkan decode queues and enabled codec extensions before opening a
+decoder. For known 4:2:0 profiles it also queries format and size support. This
+avoids reopening a stream when the device already rules out hardware decoding.
+Incomplete metadata and inconclusive queries defer to FFmpeg. Unsupported
+hardware decode falls back to software.
 Local AV1 video above 4K in MP4/MOV uses AVFoundation when it has no embedded
 subtitles and at most one AAC audio track. Native startup failure retains FFmpeg.
 High-resolution 8-bit SDR AV1 with av1C configuration uses a bounded, four-frame
@@ -294,8 +309,14 @@ reads use timeouts and the decoder’s interrupt token. HLS segment prefetching
 is bounded, with native handling for encrypted and byte-range resources.
 
 Autocrop runs on owned frame references in a background worker. Seek/toggle
-changes discard stale results. VideoToolbox luma sampling locks decoder planes
-read-only rather than downloading a full frame.
+changes discard stale results. On Linux, Vulkan shaders sample the luma plane
+for autocrop above 2560×1440 pixels and for interlace detection on flagged
+frames of at least 1280×720 pixels. Both thresholds use total pixel count.
+They return row and column maxima, a 16×16 brightness grid or groups of four
+adjacent scan lines. The workers compile shaders before reserving decoder
+images and release them before downloading the results. Unsupported formats
+and sampling failures retain the FFmpeg readback path. VideoToolbox locks
+decoder planes read-only for luma sampling.
 
 ## CI and releases
 

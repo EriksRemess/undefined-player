@@ -159,6 +159,11 @@ typedef struct UpLumaView {
 } UpLumaView;
 int up_av_frame_luma(const UpAvFrame *frame, UpLumaView *view);
 void up_av_frame_luma_free(UpLumaView *view);
+#ifdef __linux__
+int up_vulkan_crop_edges(const UpAvFrame *frame, uint8_t *edges, size_t size, int *full_range);
+int up_vulkan_crop_grid(const UpAvFrame *frame, int x, int y, int w, int h, uint8_t grid[256]);
+int up_vulkan_field_samples(const UpAvFrame *frame, uint8_t pixels[65536]);
+#endif
 int up_av_frame_is_hardware(const UpAvFrame *frame);
 int64_t up_av_frame_timestamp(const UpAvFrame *frame);
 int64_t up_av_frame_duration(const UpAvFrame *frame);

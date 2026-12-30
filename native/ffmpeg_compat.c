@@ -12,6 +12,9 @@
 #include <libavutil/sha.h>
 #include <libswresample/swresample.h>
 #include <libswscale/swscale.h>
+#ifdef __linux__
+#include "vulkan_decode.h"
+#endif
 #ifdef __APPLE__
 #include <VideoToolbox/VideoToolbox.h>
 #include "macos_logging.h"
@@ -31,6 +34,9 @@
 
 struct UpAvDecoder {
     AVCodecContext *context;
+#ifdef __linux__
+    struct UpVulkanSampler *sampler;
+#endif
 #ifdef __APPLE__
     UpAsyncDecoder *async;
 #endif
@@ -767,9 +773,19 @@ UpAvDecoder *up_av_decoder_open(UpAvFormat *format, int stream_index,
     }
     AVCodecParameters *parameters = stream->codecpar;
     const AVCodec *codec = preferred_decoder(parameters->codec_id);
-    if (prefer_hardware && hardware_device) {
+#ifdef __linux__
+    const UpVulkanDevice *vulkan = hardware_device;
+    AVBufferRef *reference = vulkan ? vulkan->ref : NULL;
+    if (prefer_hardware && reference) {
+        const AVHWDeviceContext *device = (const AVHWDeviceContext *) reference->data;
+        prefer_hardware = vulkan_can_decode(device->hwctx, parameters);
+    }
+#else
+    AVBufferRef *reference = hardware_device;
+#endif
+    if (prefer_hardware && reference) {
         const AVCodec *native = avcodec_find_decoder_by_name(avcodec_get_name(parameters->codec_id));
-        if (native && decoder_supports_hardware(native, hardware_device, parameters))
+        if (native && decoder_supports_hardware(native, reference, parameters))
             codec = native;
     }
     if (!codec) {
@@ -800,11 +816,14 @@ UpAvDecoder *up_av_decoder_open(UpAvFormat *format, int stream_index,
         goto fail;
     }
     decoder->context->pkt_timebase = stream->time_base;
-    decoder->uses_hardware = prefer_hardware && hardware_device &&
-        decoder_supports_hardware(codec, hardware_device, parameters);
+    decoder->uses_hardware = prefer_hardware && reference &&
+        decoder_supports_hardware(codec, reference, parameters);
     if (decoder->uses_hardware) {
+#ifdef __linux__
+        decoder->sampler = vulkan->sampler;
+#endif
         decoder->context->get_format = choose_hardware_format;
-        decoder->context->hw_device_ctx = av_buffer_ref(hardware_device);
+        decoder->context->hw_device_ctx = av_buffer_ref(reference);
 #ifdef __APPLE__
         decoder->context->extra_hw_frames = 4;
 #else
@@ -916,6 +935,11 @@ int up_av_decoder_receive_frame(UpAvDecoder *decoder, UpAvFrame **frame)
         av_frame_free(&native);
         return result;
     }
+#ifdef __linux__
+    // av_frame_clone preserves this borrowed pointer for the crop worker.
+    if (native->format == AV_PIX_FMT_VULKAN)
+        native->opaque = decoder->sampler;
+#endif
     *frame = (UpAvFrame *) native;
     return 0;
 }

@@ -17,9 +17,8 @@ pub(crate) struct Opened {
 #[derive(Clone, Copy)]
 struct Device(Option<*mut c_void>);
 
-// SAFETY: this is the shared FFmpeg device, never an SDL window or renderer.
-// Decoder creation takes its own AVBufferRef and device queues are synchronized.
-// Loader's owner must keep the original device live until after join.
+// SAFETY: the decoder retains the FFmpeg device and borrows the synchronized
+// Linux sampler. The renderer outlives the loader, sessions and their frames.
 unsafe impl Send for Device {}
 
 impl Device {
