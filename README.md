@@ -59,6 +59,11 @@ quits. Use **Up/Down** or scroll to adjust volume. **Shift+A** chooses audio
 and **Shift+J** chooses subtitles. Drop a subtitle file onto a playing video
 or use **Shift+S** to load it. **S** shows or hides subtitles.
 
+On Linux, press **U** to try **Sharp** on soft, low-resolution video. Press it
+again to compare with **Auto**. Choose **FSR 1** or **NIS** from the
+[upscaler menu](USAGE.md#scaling-and-hdr) with **Shift+U**, then adjust
+sharpness with **Shift+Up/Down**.
+
 **Ctrl+Shift+P** opens the command palette. **Command+Shift+P** also works
 on macOS.
 

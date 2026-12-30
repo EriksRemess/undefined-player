@@ -79,7 +79,9 @@ duration reopen at the position provided by the server.
 | C | Automatic crop |
 | Z | Zoom to fill |
 | D | Deinterlacing: Auto, On, Off |
-| U | Apple ML upscaling: Auto/Off (macOS) |
+| U | Compare Auto with the last manual upscaler on Linux, or toggle Apple ML on macOS |
+| Shift+U | Choose an upscaler on Linux |
+| Shift+Up / Shift+Down | Increase or decrease FSR or NIS sharpness on Linux |
 | I | Media details and processing statistics |
 | L | Loop |
 | Q | Quit |
@@ -160,12 +162,44 @@ for software SDR frames.
 
 ## Scaling and HDR
 
-Small square-pixel videos up to 640×480 (480×640 in portrait) use integer scaling
-when they fit. Zoom-to-fill bypasses this policy.
+By default, small square-pixel videos up to 640×480 (480×640 in portrait) use
+integer scaling when they fit. Zoom-to-fill bypasses this policy.
 
-On Linux, other sources up to 1080p use libplacebo’s Lanczos-sharp upscaler.
-HDR output requires an HDR-enabled compositor. On macOS, HDR10 and HLG use the
-display’s available HDR brightness, with tone mapping for SDR displays.
+On Linux, press **U** to compare **Sharp** with **Auto**. Pause with **Space**
+to compare the same frame. Use **Shift+U**, Up/Down and Enter to choose another
+filter, or type a command such as `upscale spline36` in the palette. **U** then
+switches between that choice and **Auto**, even after opening another video.
+The player starts in **Auto** each time you launch it.
+
+| Linux upscaler | When to use it |
+| --- | --- |
+| Auto | Integer scaling for small videos as above, Lanczos Sharp for other sources through 1080p, and libplacebo defaults above that |
+| Sharp | Soft animation or line art. Boosts local edge contrast before Lanczos Sharp scaling |
+| FSR 1 | AMD FidelityFX Super Resolution. Try this for gentle sharpening along edges |
+| NIS | NVIDIA Image Scaling. Try this for stronger outlines on soft video |
+| NIS + Deblock | Blocky MPEG‑2 or DVD footage. Softens faint 8×8 block boundaries before NIS sharpens the picture |
+| Lanczos | Crisp detail in live action |
+| Spline36 | A smoother alternative for detailed footage |
+| Bilinear | Low GPU cost and a softer picture |
+| Nearest | Hard pixel edges for pixel art |
+
+For **FSR 1** and **NIS**, press **Shift+Up/Down** to change sharpness in
+five-point steps, even while paused. FSR and NIS start at 50% and remember
+separate settings until you quit. **NIS + Deblock** shares the NIS setting,
+so you can compare them at the same strength. Choose it with **Shift+U** or
+type `upscale deblock` in the palette. Try lowering sharpness if you still
+see halos. Deblocking can soften faint details that align with the block grid.
+
+Both run in the player's Vulkan renderer on compatible GPUs from any vendor.
+They enlarge SDR video up to 2× per axis. Lanczos Sharp handles any remaining
+enlargement, HDR video and fallback if the selected shader is unavailable.
+
+Manual filters use the available space while preserving aspect ratio. They only
+apply when enlarging the picture. **I** shows the active filter or why it is
+inactive. Linux HDR output requires an HDR-enabled compositor.
+
+On macOS, HDR10 and HLG use the display’s available HDR brightness, with tone
+mapping for SDR displays.
 
 On macOS 26+, Apple ML can enlarge supported 8-bit SDR video by 2×
 while preserving its display aspect ratio. **U** toggles it; **I** shows its status.

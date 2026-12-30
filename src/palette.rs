@@ -83,6 +83,8 @@ pub(crate) struct Palette {
     pub(crate) open: bool,
     pub(crate) query: String,
     pub(crate) selected: usize,
+    #[cfg(target_os = "linux")]
+    pub(crate) upscale: crate::upscale::Mode,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -101,6 +103,8 @@ pub(crate) enum PaletteCommand {
     AudioTrack(usize),
     SubtitleTrack(Option<usize>),
     Volume(u8),
+    #[cfg(target_os = "linux")]
+    Upscale(crate::upscale::Mode),
     LoadSubtitles,
 }
 
@@ -142,6 +146,8 @@ impl Palette {
             open: false,
             query: String::new(),
             selected: 0,
+            #[cfg(target_os = "linux")]
+            upscale: crate::upscale::Mode::Auto,
         }
     }
 
@@ -248,6 +254,8 @@ impl Palette {
             (Action::ToggleMute, "Toggle mute"),
             #[cfg(target_os = "macos")]
             (Action::ToggleUpscale, "Toggle Apple ML upscaling"),
+            #[cfg(target_os = "linux")]
+            (Action::ToggleUpscale, "Toggle manual upscaling"),
         ]
         .into_iter()
         .map(|(action, label)| PaletteRow {
@@ -258,6 +266,12 @@ impl Palette {
         .collect::<Vec<_>>();
         rows.insert(1, PaletteRow::input("seek ", "Seek..."));
         rows.insert(2, PaletteRow::input("jump ", "Jump to time..."));
+        #[cfg(target_os = "linux")]
+        rows.push(PaletteRow {
+            command: PaletteCommand::Input("upscale "),
+            label: "Choose upscaler...".into(),
+            shortcut: "SHIFT+U",
+        });
         rows.push(PaletteRow::input("corners ", "Rounded corners..."));
         rows.push(PaletteRow::input(
             "language ",
@@ -330,6 +344,25 @@ impl Palette {
                 if argument.is_empty() || !choices.is_empty() {
                     return choices;
                 }
+            }
+            #[cfg(target_os = "linux")]
+            "upscale" | "upscaler" | "upscaling" => {
+                return crate::upscale::Mode::ALL
+                    .into_iter()
+                    .filter(|mode| {
+                        let label = mode.label().to_ascii_lowercase();
+                        argument.split_whitespace().all(|word| label.contains(word))
+                    })
+                    .map(|mode| PaletteRow {
+                        command: PaletteCommand::Upscale(mode),
+                        label: mode.label().into(),
+                        shortcut: if mode == self.upscale {
+                            "ACTIVE"
+                        } else {
+                            "ENTER"
+                        },
+                    })
+                    .collect();
             }
             "volume" => {
                 let levels = if argument.is_empty() {
@@ -485,6 +518,10 @@ impl Palette {
             PaletteCommand::Input(prefix) => {
                 self.query = prefix.into();
                 self.selected = 0;
+                #[cfg(target_os = "linux")]
+                if prefix == "upscale " {
+                    self.selected = self.upscale as usize;
+                }
                 None
             }
             command => Some(command),
@@ -502,6 +539,11 @@ impl Palette {
         let command = query.split_whitespace().next().unwrap_or("");
         let hint = if command == "volume" {
             Some("ENTER A PERCENTAGE FROM 0 TO 100")
+        } else if cfg!(target_os = "linux")
+            && matches!(command, "upscale" | "upscaler" | "upscaling")
+            && !rows.is_empty()
+        {
+            Some("SHIFT+UP/DOWN ADJUSTS FSR AND NIS SHARPNESS")
         } else if rows.iter().any(|row| {
             matches!(
                 row.command,
@@ -536,11 +578,13 @@ impl Palette {
             return CString::new(text).expect("palette text contains no NUL bytes");
         }
         self.selected = self.selected.min(rows.len() - 1);
+        // The overlay fits seven lines including the query and optional hint.
+        let visible = if hint.is_some() { 5 } else { 6 };
         let start = self
             .selected
             .saturating_sub(2)
-            .min(rows.len().saturating_sub(5));
-        for (index, row) in rows.iter().enumerate().skip(start).take(5) {
+            .min(rows.len().saturating_sub(visible));
+        for (index, row) in rows.iter().enumerate().skip(start).take(visible) {
             text.push_str(if index == self.selected { "> " } else { "  " });
             text.push_str(&row.label);
             text.push_str("  [");
@@ -557,6 +601,40 @@ impl Palette {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn upscaler_choices_keep_their_identity_when_filtered() {
+        use crate::upscale::Mode;
+        let tracks = Tracks::default();
+        let mut palette = Palette::new();
+        palette.upscale = Mode::Spline36;
+        palette.query = "choose upscale".into();
+        assert_eq!(palette.activate(&tracks), None);
+        assert_eq!(
+            palette.activate(&tracks),
+            Some(PaletteCommand::Upscale(Mode::Spline36))
+        );
+        for (argument, mode) in [
+            ("line art", Mode::Sharp),
+            ("fsr", Mode::Fsr),
+            ("NVIDIA", Mode::Nis),
+            ("deblock", Mode::NisDeblock),
+            ("nis deblock", Mode::NisDeblock),
+            ("AUTO", Mode::Auto),
+            ("lanczos", Mode::Lanczos),
+            ("bilinear", Mode::Bilinear),
+            ("pixel", Mode::Nearest),
+        ] {
+            palette.query = format!("upscale {argument}");
+            assert_eq!(
+                palette.activate(&tracks),
+                Some(PaletteCommand::Upscale(mode))
+            );
+        }
+        palette.query = "upscale xyz".into();
+        assert_eq!(palette.activate(&tracks), None);
+    }
 
     #[test]
     fn track_filters_do_not_hide_existing_palette_commands() {

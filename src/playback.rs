@@ -515,11 +515,18 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
                         && resume_prompt.is_none()
                         && matches!(event.key, ffi::UpKey_UP_KEY_UP | ffi::UpKey_UP_KEY_DOWN)
                     {
-                        volume.adjust(if event.key == ffi::UpKey_UP_KEY_UP {
+                        let delta = if event.key == ffi::UpKey_UP_KEY_UP {
                             5
                         } else {
                             -5
-                        });
+                        };
+                        #[cfg(target_os = "linux")]
+                        if event.modifiers == ffi::UP_MOD_SHIFT {
+                            position_notice.show_text(renderer.adjust_sharpness(delta));
+                            redraw = true;
+                            continue;
+                        }
+                        volume.adjust(delta);
                         show_volume = true;
                         continue;
                     }
@@ -599,6 +606,11 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
                         match selection {
                             Some(PaletteCommand::LoadSubtitles) => {
                                 opening.choose_file(window, true);
+                                continue;
+                            }
+                            #[cfg(target_os = "linux")]
+                            Some(PaletteCommand::Upscale(mode)) => {
+                                position_notice.show_text(renderer.set_upscale(Some(mode)));
                                 continue;
                             }
                             Some(PaletteCommand::Volume(percent)) => {
@@ -694,6 +706,10 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
                             {
                                 Some(("", 0))
                             }
+                            #[cfg(target_os = "linux")]
+                            (ffi::UpKey_UP_KEY_U, ffi::UP_MOD_SHIFT) => {
+                                Some(("upscale ", renderer.upscale_mode() as usize))
+                            }
                             (ffi::UpKey_UP_KEY_A, ffi::UP_MOD_SHIFT) => {
                                 Some(("audio ", seeks.audio_index(tracks.audio_index)))
                             }
@@ -708,6 +724,10 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
                             _ => None,
                         };
                         if let Some((prefix, index)) = menu {
+                            #[cfg(target_os = "linux")]
+                            {
+                                palette.upscale = renderer.upscale_mode();
+                            }
                             palette.open = true;
                             palette.query = prefix.into();
                             palette.selected = index;
@@ -718,6 +738,11 @@ pub(crate) unsafe fn run(app: &mut crate::app::App<'_>, opened: Opened) -> Resul
                         (action_for_key(event.key), None)
                     };
                     match action {
+                        #[cfg(target_os = "linux")]
+                        Some(Action::ToggleUpscale) => {
+                            position_notice.show_text(renderer.set_upscale(None));
+                            redraw = true;
+                        }
                         #[cfg(target_os = "macos")]
                         Some(Action::ToggleUpscale) => {
                             let enabled = renderer.toggle_upscaling();

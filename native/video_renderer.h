@@ -61,5 +61,19 @@ const char *up_video_renderer_error(const UpVideoRenderer *renderer);
 void up_video_renderer_destroy(UpVideoRenderer *renderer);
 #ifdef __APPLE__
 void up_video_renderer_set_upscaling(UpVideoRenderer *renderer, bool enabled);
-const char *up_video_renderer_upscaling_status(const UpVideoRenderer *renderer);
+#else
+// Keep in sync with src/upscale.rs.
+enum UpUpscaler {
+    UP_SCALE_AUTO,
+    UP_SCALE_SHARP,
+    UP_SCALE_FSR,
+    UP_SCALE_NIS,
+    UP_SCALE_NIS_DEBLOCK,
+    UP_SCALE_LANCZOS,
+    UP_SCALE_SPLINE36,
+    UP_SCALE_BILINEAR,
+    UP_SCALE_NEAREST,
+};
+void up_video_renderer_set_upscaler(UpVideoRenderer *renderer, uint32_t mode, uint32_t sharpness);
 #endif
+const char *up_video_renderer_upscaling_status(const UpVideoRenderer *renderer);

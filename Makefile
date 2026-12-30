@@ -127,12 +127,16 @@ check-upscale: target/tests/video-upscaler
 else
 check-native:
 	mkdir -p target/tests
-	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
+	sh native/upscale/embed.sh >target/tests/upscale_shaders.h
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Itarget/tests -ffunction-sections -fdata-sections \
 		$(shell pkg-config --cflags libplacebo sdl3 pangocairo) \
 		$(if $(FFMPEG_DIR),-I"$(FFMPEG_DIR)",$(shell pkg-config --cflags libavutil)) \
 		native/video_renderer_tests.c -o target/tests/video-renderer \
 		$(shell pkg-config --libs libplacebo sdl3 pangocairo) -lm -Wl,--gc-sections
 	target/tests/video-renderer
+
+check-upscale: check-native
+	target/tests/video-renderer --upscale
 endif
 
 deb:

@@ -605,8 +605,14 @@ unsafe extern "C" {
 unsafe extern "C" {
     pub fn up_video_renderer_destroy(renderer: *mut UpVideoRenderer);
 }
-#[cfg(target_os = "macos")]
 unsafe extern "C" {
+    #[cfg(target_os = "linux")]
+    pub fn up_video_renderer_set_upscaler(
+        renderer: *mut UpVideoRenderer,
+        mode: u32,
+        sharpness: u32,
+    );
+    #[cfg(target_os = "macos")]
     pub fn up_video_renderer_set_upscaling(renderer: *mut UpVideoRenderer, enabled: bool);
     pub fn up_video_renderer_upscaling_status(
         renderer: *const UpVideoRenderer,

@@ -1,4 +1,4 @@
-// Native library integration checks; pixel rendering is tested in Rust.
+// Native library integration checks. Use --upscale for offscreen Vulkan rendering.
 #include <pango/pangocairo.h>
 
 static int fail_drawing;
@@ -175,8 +175,198 @@ static void bitmap_subtitles_survive_crop_and_fill(void)
     }
 }
 
-int main(void)
+static void upscaling(void)
 {
+    struct pl_frame image = {.crop = {0, 0, 720, 576}};
+    struct pl_frame target = {
+        .crop = fitted_video_rect(&image, (AVRational){16, 15}, 1920, 1080, 0),
+    };
+    assert(enlarging_video(&image, &target));
+    target.crop = (pl_rect2df){0, 0, 768, 576};
+    assert(enlarging_video(&image, &target));
+    image.rotation = 1;
+    target.crop = (pl_rect2df){32, 0, 608, 720};
+    assert(!enlarging_video(&image, &target));
+    target.crop = (pl_rect2df){0, 0, 300, 400};
+    assert(!enlarging_video(&image, &target));
+    image.crop = (pl_rect2df){180, 160, 540, 416};
+    assert(enlarging_video(&image, &target));
+
+    UpVideoRenderer renderer = {.hook_failed = {[UP_SCALE_SHARP] = true}};
+    const struct pl_filter_config *filters[] = {
+        [UP_SCALE_AUTO] = &pl_filter_ewa_lanczossharp,
+        [UP_SCALE_SHARP] = &pl_filter_ewa_lanczossharp, // shader unavailable
+        [UP_SCALE_FSR] = &pl_filter_ewa_lanczossharp,
+        [UP_SCALE_NIS] = &pl_filter_ewa_lanczossharp,
+        [UP_SCALE_NIS_DEBLOCK] = &pl_filter_ewa_lanczossharp,
+        [UP_SCALE_LANCZOS] = &pl_filter_lanczos,
+        [UP_SCALE_SPLINE36] = &pl_filter_spline36,
+        [UP_SCALE_BILINEAR] = &pl_filter_bilinear,
+        [UP_SCALE_NEAREST] = &pl_filter_nearest,
+    };
+    for (unsigned mode = 0; mode <= UP_SCALE_NEAREST; mode++) {
+        up_video_renderer_set_upscaler(&renderer, mode, 50);
+        struct pl_render_params params = pl_render_default_params;
+        configure_upscaling(&renderer, &params, 720, 576, 0, true, &image);
+        assert(params.upscaler == filters[mode]);
+        const bool spatial = mode == UP_SCALE_FSR || mode == UP_SCALE_NIS ||
+                             mode == UP_SCALE_NIS_DEBLOCK;
+        assert(params.num_hooks == spatial);
+        assert(params.downscaler == pl_render_default_params.downscaler);
+        params = pl_render_default_params;
+        configure_upscaling(&renderer, &params, 720, 576, 0, false, &image);
+        assert(params.upscaler == filters[UP_SCALE_AUTO] && !params.num_hooks);
+        assert(params.downscaler == pl_render_default_params.downscaler);
+        if (spatial) {
+            params = pl_render_default_params;
+            const struct pl_frame hdr = {.color.transfer = PL_COLOR_TRC_PQ};
+            configure_upscaling(&renderer, &params, 720, 576, 0, true, &hdr);
+            assert(params.upscaler == filters[UP_SCALE_AUTO] && !params.num_hooks);
+            renderer.hook_failed[mode] = true;
+            configure_upscaling(&renderer, &params, 720, 576, 0, true, &image);
+            assert(params.upscaler == filters[UP_SCALE_AUTO] && !params.num_hooks);
+        }
+    }
+    up_video_renderer_set_upscaler(&renderer, UP_SCALE_AUTO, 50);
+    struct pl_render_params params = pl_render_default_params;
+    configure_upscaling(&renderer, &params, 320, 240, 2, true, &image);
+    assert(params.upscaler == &pl_filter_nearest);
+}
+
+static struct pl_frame rgb_frame(pl_gpu gpu, int w, int h, const void *data)
+{
+    pl_tex texture = pl_tex_create(gpu, pl_tex_params(
+        .w = w, .h = h, .format = pl_find_named_fmt(gpu, "rgba8"),
+        .sampleable = data != NULL, .renderable = !data, .blit_dst = !data, .host_readable = !data,
+        .initial_data = data));
+    assert(texture);
+    return (struct pl_frame) {
+        .num_planes = 1,
+        .planes = {{.texture = texture, .components = 4, .component_mapping = {0, 1, 2, 3}}},
+        .repr = pl_color_repr_rgb, .color = pl_color_space_srgb, .crop = {0, 0, w, h},
+    };
+}
+
+static void deblock_before_nis(UpVideoRenderer *renderer)
+{
+    // Two faint seams on the 8-pixel grid, a strong edge on it, and an
+    // equally faint edge away from it. Crop by an odd number of pixels.
+    uint8_t input[32][40][4];
+    for (int y = 0; y < 32; y++) {
+        for (int x = 0; x < 40; x++) {
+            int gray = 64 + 6 * (x >= 8) + 100 * (x >= 16) + 6 * (x >= 27) + 6 * (y >= 8);
+            memset(input[y][x], gray, 3);
+            input[y][x][3] = 255;
+        }
+    }
+    pl_gpu gpu = renderer->vulkan->gpu;
+    struct pl_frame image = rgb_frame(gpu, 40, 32, input);
+    image.crop = (pl_rect2df){3, 3, 38, 30};
+    struct pl_frame target = rgb_frame(gpu, 70, 54, NULL);
+    uint8_t out[3][54][70][4];
+    const enum UpUpscaler modes[] = {UP_SCALE_NIS, UP_SCALE_NIS_DEBLOCK, UP_SCALE_NIS};
+    for (int i = 0; i < 3; i++) {
+        up_video_renderer_set_upscaler(renderer, modes[i], 100);
+        struct pl_render_params params = pl_render_default_params;
+        configure_upscaling(renderer, &params, 40, 32, 0, true, &image);
+        assert(pl_render_image(renderer->renderer, &image, &target, &params));
+        assert(!pl_renderer_get_errors(renderer->renderer).errors);
+        assert(pl_tex_download(gpu, pl_tex_transfer_params(
+            .tex = target.planes[0].texture, .ptr = out[i])));
+    }
+    int vertical = out[0][34][10][0] - out[0][34][9][0];
+    int horizontal = out[0][10][18][0] - out[0][9][18][0];
+    assert(vertical >= 5 && horizontal >= 5);
+    assert(abs(out[1][34][10][0] - out[1][34][9][0]) <= vertical / 2);
+    assert(abs(out[1][10][18][0] - out[1][9][18][0]) <= horizontal / 2);
+    for (int x = 0; x < 70; x++) {
+        assert(abs(out[2][34][x][0] - out[0][34][x][0]) <= 2);
+        if (x >= 20)
+            assert(abs(out[1][34][x][0] - out[0][34][x][0]) <= 2);
+    }
+    pl_tex_destroy(gpu, &image.planes[0].texture);
+    pl_tex_destroy(gpu, &target.planes[0].texture);
+}
+
+static void sharpen_soft_edge(void)
+{
+    pl_log log = pl_log_create(PL_API_VER, pl_log_params(
+        .log_cb = pl_log_simple, .log_priv = stderr, .log_level = PL_LOG_WARN));
+    pl_vulkan vk = pl_vulkan_create(log, pl_vulkan_params(.allow_software = true));
+    assert(vk);
+    UpVideoRenderer renderer = {.vulkan = vk, .renderer = pl_renderer_create(log, vk->gpu)};
+    assert(renderer.renderer);
+    deblock_before_nis(&renderer);
+    uint8_t input[16][32][4], output[64][128][4];
+    for (int y = 0; y < 16; y++) {
+        for (int x = 0; x < 32; x++) {
+            int gray = x < 15 ? 40 : x == 15 ? 89 : x == 16 ? 166 : 215;
+            memset(input[y][x], gray, 3);
+            input[y][x][3] = 255;
+        }
+    }
+    struct pl_frame image = rgb_frame(vk->gpu, 32, 16, input);
+    struct pl_frame target = rgb_frame(vk->gpu, 128, 64, NULL);
+    const enum UpUpscaler modes[] = {
+        UP_SCALE_AUTO, UP_SCALE_SHARP, UP_SCALE_FSR, UP_SCALE_FSR,
+        UP_SCALE_NIS, UP_SCALE_NIS, UP_SCALE_AUTO,
+    };
+    const size_t count = sizeof(modes) / sizeof(*modes);
+    int contrast[sizeof(modes) / sizeof(*modes)];
+    for (size_t i = 0; i < count; i++) {
+        up_video_renderer_set_upscaler(&renderer, modes[i], i % 2 ? 100 : 0);
+        struct pl_render_params params = pl_render_default_params;
+        configure_upscaling(&renderer, &params, 32, 16, 0, true, &image);
+        assert(pl_render_image(renderer.renderer, &image, &target, &params));
+        assert(!pl_renderer_get_errors(renderer.renderer).errors);
+        assert(pl_tex_download(vk->gpu, pl_tex_transfer_params(
+            .tex = target.planes[0].texture, .ptr = output)));
+        contrast[i] = output[32][65][0] - output[32][62][0];
+        assert(abs(output[32][16][0] - 40) <= 2 && abs(output[32][112][0] - 215) <= 2);
+    }
+    assert(contrast[1] > contrast[0] + 10);
+    assert(contrast[3] > contrast[2] + 8);
+    assert(contrast[5] > contrast[4] + 8);
+    assert(abs(contrast[6] - contrast[0]) <= 2);
+    pl_tex_destroy(vk->gpu, &image.planes[0].texture);
+    pl_tex_destroy(vk->gpu, &target.planes[0].texture);
+
+    // Cover a cropped, rotated picture with partial workgroups on both axes.
+    image = rgb_frame(vk->gpu, 32, 16, input);
+    image.rotation = PL_ROTATION_90;
+    image.crop = (pl_rect2df){4, 0, 28, 16};
+    target = rgb_frame(vk->gpu, 25, 41, NULL);
+    for (unsigned mode = UP_SCALE_FSR; mode <= UP_SCALE_NIS_DEBLOCK; mode++) {
+        up_video_renderer_set_upscaler(&renderer, mode, 50);
+        struct pl_render_params params = pl_render_default_params;
+        configure_upscaling(&renderer, &params, 32, 16, 0, true, &image);
+        assert(pl_render_image(renderer.renderer, &image, &target, &params));
+        assert(!pl_renderer_get_errors(renderer.renderer).errors);
+        uint8_t rotated[41][25][4];
+        assert(pl_tex_download(vk->gpu, pl_tex_transfer_params(
+            .tex = target.planes[0].texture, .ptr = rotated)));
+        for (int x = 0; x < 25; x++) {
+            assert(abs(rotated[0][x][0] - 40) <= 3);
+            assert(abs(rotated[40][x][0] - 215) <= 3);
+            assert(rotated[19][x][0] < 115 && rotated[21][x][0] > 140);
+        }
+    }
+    pl_tex_destroy(vk->gpu, &image.planes[0].texture);
+    pl_tex_destroy(vk->gpu, &target.planes[0].texture);
+    pl_renderer_destroy(&renderer.renderer);
+    pl_mpv_user_shader_destroy(&renderer.sharpen);
+    spatial_destroy(&renderer.spatial, vk->gpu);
+    pl_vulkan_destroy(&vk);
+    pl_log_destroy(&log);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 2 && !strcmp(argv[1], "--upscale")) {
+        sharpen_soft_edge();
+        puts("Native renderer: Sharp, FSR 1, NIS, deblocking, rotation and switching back to Auto passed");
+        return 0;
+    }
     struct pl_frame cropped = {.crop = {.x1 = 720, .y1 = 480}};
     const UpVideoCrop crop = {720,480,0,112,720,372};
     apply_video_crop(&cropped,720,480,&crop);
@@ -195,6 +385,7 @@ int main(void)
     bitmap_subtitles_survive_crop_and_fill();
     rotated_video();
     integer_scaled_video();
-    puts("Native renderer: subtitles, crop/fill, rotation, integer scaling, and deinterlacing passed");
+    upscaling();
+    puts("Native renderer: subtitles, crop/fill, rotation, scaling, and deinterlacing passed");
     return 0;
 }

@@ -13,6 +13,8 @@ pub(crate) struct Renderer<'window> {
     zoom: crate::zoom::Zoom,
     #[cfg(target_os = "macos")]
     upscaling: bool,
+    #[cfg(target_os = "linux")]
+    upscaling: crate::upscale::Selection,
     corner_radius: u16,
     corner_pixels: f32,
     corner_disabled: bool,
@@ -61,7 +63,7 @@ fn processing_details(
     details: &str,
     deinterlace: &str,
     zoom: &str,
-    upscale: Option<&str>,
+    upscale: &str,
     crop: Option<&ffi::UpVideoCrop>,
 ) -> String {
     let mut text = String::new();
@@ -85,10 +87,8 @@ fn processing_details(
             text.push_str(deinterlace);
             text.push_str("\nZOOM: ");
             text.push_str(zoom);
-            if let Some(upscale) = upscale {
-                text.push_str("\nUPSCALE: ");
-                text.push_str(upscale);
-            }
+            text.push_str("\nUPSCALE: ");
+            text.push_str(upscale);
         }
     }
     text
@@ -115,6 +115,8 @@ impl<'window> Renderer<'window> {
             zoom: crate::zoom::Zoom::default(),
             #[cfg(target_os = "macos")]
             upscaling: true,
+            #[cfg(target_os = "linux")]
+            upscaling: crate::upscale::Selection::default(),
             corner_radius: 0,
             corner_pixels: 0.0,
             corner_disabled: false,
@@ -197,6 +199,47 @@ impl<'window> Renderer<'window> {
         self.upscaling.toggle();
         unsafe { ffi::up_video_renderer_set_upscaling(self.context, self.upscaling) };
         self.upscaling
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn upscale_mode(&self) -> crate::upscale::Mode {
+        self.upscaling.current
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn set_upscale(&mut self, choice: Option<crate::upscale::Mode>) -> CString {
+        let mode = choice.unwrap_or_else(|| self.upscaling.toggle_target());
+        self.upscaling.select(mode);
+        self.apply_upscale()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn adjust_sharpness(&mut self, delta: i8) -> CString {
+        if self.upscaling.adjust_sharpness(delta) {
+            self.apply_upscale()
+        } else {
+            c"SELECT FSR OR NIS WITH SHIFT+U".to_owned()
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn apply_upscale(&mut self) -> CString {
+        let mode = self.upscale_mode();
+        let sharpness = self.upscaling.sharpness();
+        unsafe {
+            ffi::up_video_renderer_set_upscaler(
+                self.context,
+                mode as u32,
+                sharpness.unwrap_or(0).into(),
+            )
+        };
+        let label = mode.label().to_ascii_uppercase();
+        let status = match sharpness {
+            Some(percent) => format!("{label}  {percent}%"),
+            None => format!("UPSCALE: {label}"),
+        };
+        eprintln!("{}", status.to_ascii_lowercase());
+        CString::new(status).expect("upscaler labels contain no NUL bytes")
     }
 
     pub(crate) fn toggle_zoom(&mut self) -> bool {
@@ -292,7 +335,6 @@ impl<'window> Renderer<'window> {
             .map_or(c"", |overlay| overlay.text)
             .to_string_lossy();
         let details = overlays.details.map_or_else(String::new, |details| {
-            #[cfg(target_os = "macos")]
             let upscale =
                 unsafe { CStr::from_ptr(ffi::up_video_renderer_upscaling_status(self.context)) }
                     .to_string_lossy();
@@ -300,16 +342,7 @@ impl<'window> Renderer<'window> {
                 &details.to_string_lossy(),
                 self.deinterlace.status(field != 0),
                 self.zoom.status(fill),
-                {
-                    #[cfg(target_os = "macos")]
-                    {
-                        Some(upscale.as_ref())
-                    }
-                    #[cfg(not(target_os = "macos"))]
-                    {
-                        None
-                    }
-                },
+                &upscale,
                 crop.as_ref(),
             )
         });

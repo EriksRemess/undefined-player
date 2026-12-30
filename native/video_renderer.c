@@ -26,11 +26,20 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "upscale/spatial.h"
+
 struct UpVideoRenderer {
     pl_log log;
     pl_vulkan vulkan;
     pl_swapchain swapchain;
     pl_renderer renderer;
+    enum UpUpscaler upscaler;
+    const char *upscale_status;
+    const struct pl_hook *sharpen;
+    struct UpSpatial spatial;
+    const struct pl_hook *active_hook;
+    bool hook_failed[UP_SCALE_NEAREST + 1];
+    char spatial_status[40];
     pl_dispatch corner_dispatch;
     bool corner_warning;
     pl_tex textures[4];
@@ -672,6 +681,123 @@ static void configure_deinterlace(struct pl_frame *image,
                                 image->prev && image->next ? &temporal : &spatial;
 }
 
+void up_video_renderer_set_upscaler(UpVideoRenderer *renderer, uint32_t mode, uint32_t sharpness)
+{
+    renderer->upscaler = mode <= UP_SCALE_NEAREST ? mode : UP_SCALE_AUTO;
+    renderer->spatial.sharpness = sharpness > 100 ? 100 : sharpness;
+}
+
+const char *up_video_renderer_upscaling_status(const UpVideoRenderer *renderer)
+{
+    return renderer->upscale_status ? renderer->upscale_status : "AUTO";
+}
+
+// Steepen soft outlines at source resolution. Ignore small differences in flat
+// areas and keep each channel within its local range to avoid new halos.
+static const char sharpen_shader[] =
+    "//!HOOK MAIN\n"
+    "//!BIND HOOKED\n"
+    "//!DESC Sharpen outlines\n"
+    "vec4 hook() {\n"
+    "    vec4 c = HOOKED_tex(HOOKED_pos);\n"
+    "    vec3 n = HOOKED_texOff(vec2( 0, -1)).rgb;\n"
+    "    vec3 s = HOOKED_texOff(vec2( 0,  1)).rgb;\n"
+    "    vec3 e = HOOKED_texOff(vec2( 1,  0)).rgb;\n"
+    "    vec3 w = HOOKED_texOff(vec2(-1,  0)).rgb;\n"
+    "    vec3 lo = min(c.rgb, min(min(n, s), min(e, w)));\n"
+    "    vec3 hi = max(c.rgb, max(max(n, s), max(e, w)));\n"
+    "    vec3 luma = vec3(0.2126, 0.7152, 0.0722);\n"
+    "    float edge = dot(4.0 * c.rgb - n - s - e - w, luma);\n"
+    "    float weight = smoothstep(0.04, 0.18, dot(hi - lo, luma));\n"
+    "    float boost = weight * clamp(0.65 * edge, -0.12, 0.12);\n"
+    "    return vec4(clamp(c.rgb + boost, lo, hi), c.a);\n"
+    "}\n";
+
+static bool enlarging_video(const struct pl_frame *image, const struct pl_frame *target)
+{
+    const float w = fabsf(pl_rect_w(image->crop));
+    const float h = fabsf(pl_rect_h(image->crop));
+    const float dw = fabsf(pl_rect_w(target->crop));
+    const float dh = fabsf(pl_rect_h(target->crop));
+    return image->rotation % 2 ? dw > h + 0.01f || dh > w + 0.01f :
+                                 dw > w + 0.01f || dh > h + 0.01f;
+}
+
+static const char *configure_upscaling(UpVideoRenderer *renderer, struct pl_render_params *params,
+                                       int width, int height, uint32_t integer_scale,
+                                       bool enlarging, const struct pl_frame *image)
+{
+    if (integer_scale) {
+        params->upscaler = &pl_filter_nearest;
+        return "AUTO (INTEGER)";
+    }
+    // Preserve the original reconstruction of subsampled chroma when the
+    // picture itself is not enlarged. Never change the downscaler.
+    if (!enlarging || renderer->upscaler == UP_SCALE_AUTO) {
+        const bool hd = (width <= 1920 && height <= 1080) ||
+                        (width <= 1080 && height <= 1920);
+        if (hd) {
+            params->upscaler = &pl_filter_ewa_lanczossharp;
+            params->antiringing_strength = 0.2f;
+        }
+        if (!enlarging)
+            return "INACTIVE (NO ENLARGEMENT)";
+        return hd ? "AUTO (LANCZOS SHARP)" : "AUTO (DEFAULT)";
+    }
+    switch (renderer->upscaler) {
+    case UP_SCALE_FSR:
+    case UP_SCALE_NIS:
+    case UP_SCALE_NIS_DEBLOCK:
+    case UP_SCALE_SHARP:
+        params->upscaler = &pl_filter_ewa_lanczossharp;
+        params->antiringing_strength = 0.2f;
+        if (renderer->hook_failed[renderer->upscaler])
+            return "LANCZOS SHARP (FALLBACK)";
+        if (renderer->upscaler == UP_SCALE_SHARP) {
+            if (!renderer->sharpen)
+                renderer->sharpen = pl_mpv_user_shader_parse(renderer->vulkan->gpu,
+                    sharpen_shader, sizeof(sharpen_shader) - 1);
+            if (!renderer->sharpen) {
+                renderer->hook_failed[UP_SCALE_SHARP] = true;
+                fprintf(stderr, "warning: sharpening unavailable, using Lanczos Sharp\n");
+                return "LANCZOS SHARP (FALLBACK)";
+            }
+            renderer->active_hook = renderer->sharpen;
+        } else {
+            if (pl_color_space_is_hdr(&image->color))
+                return "LANCZOS SHARP (HDR)";
+            struct UpSpatial *state = &renderer->spatial;
+            state->mode = renderer->upscaler;
+            state->crop = image->crop;
+            const bool deblock = state->mode == UP_SCALE_NIS_DEBLOCK;
+            const bool fsr = state->mode == UP_SCALE_FSR;
+            state->hook = (struct pl_hook) {
+                .stages = PL_HOOK_RGB, .input = PL_HOOK_SIG_TEX, .priv = state,
+                .hook = spatial_hook, .signature = fsr ? 0x465352 : deblock ? 0x4e495344 : 0x4e4953,
+            };
+            renderer->active_hook = &state->hook;
+            snprintf(renderer->spatial_status, sizeof(renderer->spatial_status),
+                     "%s %u%%", fsr ? "FSR 1" : deblock ? "NIS + DEBLOCK" : "NIS", state->sharpness);
+        }
+        params->hooks = &renderer->active_hook;
+        params->num_hooks = 1;
+        return renderer->upscaler == UP_SCALE_SHARP ? "SHARP" : renderer->spatial_status;
+    case UP_SCALE_LANCZOS:
+        params->upscaler = &pl_filter_lanczos;
+        params->antiringing_strength = 0.2f;
+        return "LANCZOS";
+    case UP_SCALE_SPLINE36:
+        params->upscaler = &pl_filter_spline36;
+        return "SPLINE36";
+    case UP_SCALE_NEAREST:
+        params->upscaler = &pl_filter_nearest;
+        return "NEAREST";
+    default:
+        params->upscaler = &pl_filter_bilinear;
+        return "BILINEAR";
+    }
+}
+
 static bool overlay_rect_visible(pl_rect2df rect)
 {
     return isfinite(rect.x0) && isfinite(rect.y0) &&
@@ -764,10 +890,12 @@ int up_video_renderer_display(UpVideoRenderer *renderer, void *frame_pointer,
                            image.rotation, width, height);
         image.crop = (pl_rect2df) {rect[0], rect[1], rect[2], rect[3]};
     }
-    const uint32_t integer_scale = fill ? 0 : up_video_integer_scale(
-        fabs(image.crop.x1 - image.crop.x0), fabs(image.crop.y1 - image.crop.y0),
-        frame->sample_aspect_ratio.num, frame->sample_aspect_ratio.den,
-        image.rotation, width, height);
+    uint32_t integer_scale = 0;
+    if (!fill && renderer->upscaler == UP_SCALE_AUTO)
+        integer_scale = up_video_integer_scale(
+            fabs(pl_rect_w(image.crop)), fabs(pl_rect_h(image.crop)),
+            frame->sample_aspect_ratio.num, frame->sample_aspect_ratio.den,
+            image.rotation, width, height);
     target.crop = fill ? (pl_rect2df) {0, 0, width, height} :
                         fitted_video_rect(&image, frame->sample_aspect_ratio, width, height,
                                            integer_scale);
@@ -885,16 +1013,9 @@ int up_video_renderer_display(UpVideoRenderer *renderer, void *frame_pointer,
     params.background_color[1] = 0.0f;
     params.background_color[2] = 0.0f;
     params.background_transparency = 0.0f;
-    // Use sharper reconstruction through 1080p, including portrait sources.
-    // Mild anti-ringing limits halos when enlarging these frames to 4K.
-    // Hardware-decoded Vulkan frames stay on-device throughout scaling.
-    if (integer_scale)
-        params.upscaler = &pl_filter_nearest;
-    else if ((frame->width <= 1920 && frame->height <= 1080) ||
-             (frame->width <= 1080 && frame->height <= 1920)) {
-        params.upscaler = &pl_filter_ewa_lanczossharp;
-        params.antiringing_strength = 0.2f;
-    }
+    const bool enlarging = enlarging_video(&image, &target);
+    renderer->upscale_status = configure_upscaling(renderer, &params, frame->width, frame->height,
+                                                   integer_scale, enlarging, &image);
     // Dynamic HDR peak detection scans the full frame and eventually contends
     // with 8K60 AV1 decoding on this GPU. Keep it for lower resolutions, but
     // use the source's mastering metadata for 8K HDR presentation.
@@ -906,6 +1027,15 @@ int up_video_renderer_display(UpVideoRenderer *renderer, void *frame_pointer,
     }
     struct pl_render_errors render_errors =
         pl_renderer_get_errors(renderer->renderer);
+    if (params.num_hooks && (render_errors.errors & PL_RENDER_ERR_HOOKS)) {
+        renderer->hook_failed[renderer->upscaler] = true;
+        pl_renderer_reset_errors(renderer->renderer,
+            &(struct pl_render_errors){.errors = PL_RENDER_ERR_HOOKS});
+        fprintf(stderr, "warning: %s failed, using Lanczos Sharp\n", renderer->upscale_status);
+        renderer->upscale_status = "LANCZOS SHARP (FALLBACK)";
+    }
+    if (enlarging && (render_errors.errors & PL_RENDER_ERR_SAMPLING))
+        renderer->upscale_status = "SAMPLING FALLBACK";
     if (render_errors.errors & PL_RENDER_ERR_DEINTERLACING) {
         set_error(renderer, "libplacebo deinterlacing failed");
         goto out;
@@ -1011,6 +1141,8 @@ void up_video_renderer_destroy(UpVideoRenderer *renderer)
         pl_tex_destroy(renderer->vulkan->gpu,
                        &renderer->text_subtitle_texture);
         pl_renderer_destroy(&renderer->renderer);
+        spatial_destroy(&renderer->spatial, renderer->vulkan->gpu);
+        pl_mpv_user_shader_destroy(&renderer->sharpen);
         pl_dispatch_destroy(&renderer->corner_dispatch);
         pl_swapchain_destroy(&renderer->swapchain);
         pl_vulkan_destroy(&renderer->vulkan);
