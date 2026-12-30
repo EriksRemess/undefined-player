@@ -78,6 +78,12 @@ tests generate fixtures with `ffmpeg` (including libx264 and libvpx-vp9)
 and use dummy SDL drivers. Linux text tests require DejaVu fonts. No desktop
 or GPU is needed for these checks.
 
+On Linux, `make check-upscale` also renders a soft edge offscreen with Vulkan.
+It checks Sharp, FSR 1, NIS, sharpness adjustment, returning to Auto, and a
+rotated crop with odd output dimensions. The deblocking test checks weak
+block boundaries, real edges and grid alignment after cropping. A software
+Vulkan driver such as Mesa Lavapipe works without a desktop.
+
 The ignored `external_network_media_survives_long_pause` test uses `UP_TEST_URL`
 and pauses for `UP_TEST_PAUSE_SECONDS` (600 by default).
 Run `cargo test rejected_hls_segments -- --ignored` to check HTTP errors at the
@@ -194,7 +200,7 @@ bundled executable.
 | Demux, decode, buffering | `media.rs`, `decoder.rs`, `worker.rs`, `read_ahead.rs` |
 | Audio and subtitles | `audio.rs`, `volume.rs`, `subtitles.rs`, `external.rs` |
 | Window, controls, overlays | `window.rs`, `geometry.rs`, `overlay.rs`, `pixel_font.rs` |
-| Video analysis and geometry | `autocrop.rs`, `deinterlace.rs`, `luma.rs`, `zoom.rs` |
+| Video analysis, scaling and geometry | `autocrop.rs`, `deinterlace.rs`, `luma.rs`, `upscale.rs`, `zoom.rs` |
 | Settings and resume | `config.rs`, `resume.rs` |
 | Streams and metadata | `source.rs`, `hls.rs`, `youtube.rs`, `metadata.rs`, `chapters.rs`, `artwork.rs` |
 | Desktop media controls | `mpris.rs` (Linux), `mpris_macos.rs` (macOS), shared `mpris_types.rs` |
@@ -218,6 +224,16 @@ P010 upload and compute conversion; software SDR uses RGBA8.
 Linux deinterlacing uses YADIF with valid adjacent frames and bob otherwise.
 macOS uses spatial bob. Seeks and format/timestamp discontinuities invalidate
 temporal references. Progressive hardware frames bypass interlace analysis.
+
+Linux runs FSR 1 and NIS in libplacebo's resizable RGB hook. The build embeds
+the GLSL in `native/upscale/`. The FSR passes adapt the FP32 EASU and RCAS
+algorithms from [AMD FSR 1](https://github.com/GPUOpen-Effects/FidelityFX-FSR/blob/a21ffb8f6c13233ba336352bdff293894c706575/ffx-fsr/ffx_fsr1.h).
+The NIS shader, SDR parameters and FP32 filter banks come from
+[NVIDIA Image Scaling 1.0.3](https://github.com/NVIDIAGameWorks/NVIDIAImageScaling/tree/35e13ba316c98eeecf16f37eae70ce88019911f6/NIS).
+Both use renderer-owned intermediate textures. The NIS coefficient textures
+are uploaded once per renderer. NIS + Deblock runs a source-resolution luma
+filter before NIS, using the original crop offset to locate 8×8 boundaries.
+See `debian/copyright` for license notices.
 
 Apple ML sessions initialize asynchronously. Enhancement preserves source SAR,
 crop, rotation, and color metadata. Incompatible decoder padding is copied into

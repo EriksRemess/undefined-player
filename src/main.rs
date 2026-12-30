@@ -37,6 +37,8 @@ mod resume;
 mod source;
 mod stream;
 mod subtitles;
+#[cfg(target_os = "linux")]
+mod upscale;
 mod volume;
 mod window;
 mod worker;

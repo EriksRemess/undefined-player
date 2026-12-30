@@ -68,7 +68,6 @@ pub(crate) enum Action {
     ToggleMute,
     TogglePause,
     ToggleSubtitles,
-    #[cfg(target_os = "macos")]
     ToggleUpscale,
 }
 
@@ -91,7 +90,6 @@ pub(crate) fn action_shortcut(action: &Action) -> &'static str {
         Action::ToggleMute => "M",
         Action::TogglePause => "SPACE",
         Action::ToggleSubtitles => "S",
-        #[cfg(target_os = "macos")]
         Action::ToggleUpscale => "U",
     }
 }
@@ -114,7 +112,6 @@ pub(crate) fn action_for_key(key: u32) -> Option<Action> {
         ffi::UpKey_UP_KEY_I => Some(Action::ToggleInfo),
         ffi::UpKey_UP_KEY_SPACE => Some(Action::TogglePause),
         ffi::UpKey_UP_KEY_S => Some(Action::ToggleSubtitles),
-        #[cfg(target_os = "macos")]
         ffi::UpKey_UP_KEY_U => Some(Action::ToggleUpscale),
         _ => None,
     }

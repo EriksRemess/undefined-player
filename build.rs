@@ -123,6 +123,7 @@ fn main() {
     println!("cargo:rerun-if-changed=native/text_raster.h");
     println!("cargo:rerun-if-changed=native/video_renderer.c");
     println!("cargo:rerun-if-changed=native/video_renderer.h");
+    println!("cargo:rerun-if-changed=native/upscale");
     println!("cargo:rerun-if-changed=native/ffmpeg_compat.c");
     println!("cargo:rerun-if-changed=native/ffmpeg_compat.h");
     println!("cargo:rerun-if-changed=native/ffmpeg_luma.h");
@@ -151,8 +152,16 @@ fn main() {
         .arg(&protocol_source);
     run(scanner_source, "Wayland xdg-shell code generation");
 
+    let mut shaders = Command::new("sh");
+    shaders.arg("native/upscale/embed.sh").stdout(
+        std::fs::File::create(out_dir.join("upscale_shaders.h")).expect("create shader header"),
+    );
+    run(shaders, "Vulkan upscaler shader embedding");
+
     let mut cc = Command::new("cc");
     cc.arg("-std=c11")
+        .arg("-I")
+        .arg(&out_dir)
         .args(["-O2", "-fPIC", "-Wall", "-Wextra", "-Werror"])
         .args(pkg_config(
             "--cflags",
